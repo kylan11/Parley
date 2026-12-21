@@ -134,14 +134,14 @@ fn parse_optional_datetime_property(
     Ok(Some((apply_tz(dt, value, tzid.as_deref())?, false)))
 }
 
-fn parse_naive_or_utc(value: &str) -> Result<NaiveDateTime> {
+pub(super) fn parse_naive_or_utc(value: &str) -> Result<NaiveDateTime> {
     if let Some(stripped) = value.strip_suffix('Z') {
         return NaiveDateTime::parse_from_str(stripped, "%Y%m%dT%H%M%S").map_err(|e| e.into());
     }
     NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S").map_err(|e| e.into())
 }
 
-fn apply_tz(naive: NaiveDateTime, raw: &str, tzid: Option<&str>) -> Result<DateTime<Utc>> {
+pub(super) fn apply_tz(naive: NaiveDateTime, raw: &str, tzid: Option<&str>) -> Result<DateTime<Utc>> {
     if raw.ends_with('Z') {
         return Ok(Utc.from_utc_datetime(&naive));
     }

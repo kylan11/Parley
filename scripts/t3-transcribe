@@ -1,0 +1,121 @@
+#!/usr/bin/python -I
+"""Send Parley PCM or an OpenCode Voice recording to the local T3 worker."""
+
+import argparse
+import fcntl
+import http.client
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import time
+
+base = Path(os.environ.get("T3CODE_HOME", Path.home() / ".t3"))
+runtime = base / "userdata/server-runtime.json"
+
+
+def bearer(server, renew):
+    # T3 has no speech-only scope. Keep the short-lived credential in user tmpfs.
+    directory = Path(os.environ["XDG_RUNTIME_DIR"])
+    if directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077:
+        raise RuntimeError("Private user runtime directory required")
+    with (directory / "t3-speech.session").open("a+") as cache:
+        fcntl.flock(cache, fcntl.LOCK_EX)
+        cache.seek(0)
+        lines = cache.read().splitlines()
+        age = time.time() - os.fstat(cache.fileno()).st_mtime
+        if not renew and len(lines) == 2 and lines[0] == server and 0 <= age < 540:
+            return lines[1]
+        token = subprocess.check_output(
+            [base / "bin/t3", "auth", "session", "issue", "--base-dir", base,
+             "--label", "Local speech", "--scope", "orchestration:operate",
+             "--ttl", "10m", "--token-only"],
+            timeout=10, stderr=subprocess.DEVNULL, text=True,
+        ).strip()
+        cache.truncate(0)
+        cache.write(server + "\n" + token + "\n")
+        return token
+
+
+def request(audio, preview):
+    deadline = time.monotonic() + 20
+    renew = False
+    while True:
+        try:
+            state = json.loads(runtime.read_text())
+            pid, port = int(state["pid"]), int(state["port"])
+            if Path(f"/proc/{pid}").stat().st_uid != os.getuid():
+                raise RuntimeError("Unexpected T3 user")
+            token = bearer(str(state["startedAt"]), renew)
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+            try:
+                method, path = ("GET", "status") if audio is None else ("POST", "transcribe")
+                conn.request(method, "/api/voice/" + path, audio, {
+                    "Authorization": "Bearer " + token, "Content-Type": "application/octet-stream"
+                })
+                response = conn.getresponse()
+                result = json.load(response)
+            finally:
+                conn.close()
+            if response.status == 200:
+                if audio is not None:
+                    return result["text"]
+                if result["state"] == "ready":
+                    return result["modelId"]
+                error = "Speech model is not ready in T3 Code"
+            elif response.status == 401 and not renew:
+                renew = True
+                continue
+            elif response.status == 503 or result.get("reason") == "speech_busy":
+                error = "T3 Code speech is busy"
+            else:
+                raise RuntimeError(f"T3 Code speech failed (HTTP {response.status})")
+        except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError):
+            error = "Start T3 Code and enable voice transcription"
+        if preview:
+            return ""
+        if time.monotonic() >= deadline:
+            raise RuntimeError(error)
+        time.sleep(0.25)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--check", action="store_true")
+    source.add_argument("--pcm", action="store_true")
+    source.add_argument("-f", type=Path)
+    parser.add_argument("--preview", action="store_true")
+    parser.add_argument("-l", default="auto")
+    # OpenCode checks the model file before passing these whisper-cli options.
+    parser.add_argument("-m")
+    parser.add_argument("-np", action="store_true")
+    parser.add_argument("-nt", action="store_true")
+    args = parser.parse_args()
+    if args.check:
+        return request(None, False)
+    pcm = sys.stdin.buffer.read() if args.pcm else subprocess.check_output(
+        ["/usr/bin/ffmpeg", "-nostdin", "-loglevel", "error", "-i", args.f,
+         "-f", "s16le", "-ac", "1", "-ar", "16000", "-"], timeout=60,
+    )
+    if not pcm or len(pcm) % 2:
+        raise RuntimeError("Expected 16 kHz mono PCM16")
+    translate = args.l == "auto-translate"
+    metadata = json.dumps(dict(
+        speechLanguage="auto" if translate else args.l, speechTranslateToEnglish=translate,
+        speechCustomWords=[], speechRemoveFillerWords=False, speechSilenceFiltering=False,
+    )).encode()
+    # The high bit selects signed little-endian PCM16 instead of float32.
+    return request(struct.pack("<I", 0x80000000 | len(metadata)) + metadata + pcm, args.preview)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        print(main())
+    except RuntimeError as error:
+        sys.exit(str(error))
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError, http.client.HTTPException):
+        sys.exit("Unable to reach local T3 Code speech. Check the desktop app and CLI.")

@@ -24,7 +24,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use gpui_kit::App;
+use gpui_kit::{App, BorrowAppContext};
 use serde::Deserialize;
 
 use parley_core::calendar::repository::CalendarRepository;
@@ -193,8 +193,7 @@ fn notification_text(kind: &Kind) -> (&'static str, String) {
 /// What the user did with a "call detected — record?" notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallPromptResponse {
-    /// Clicked the "Record" action button.
-    Record,
+    Record(&'static str),
     /// Clicked the notification body (the `default` action).
     Open,
     /// Closed it, let it expire, or the server doesn't support actions.
@@ -204,7 +203,7 @@ pub enum CallPromptResponse {
 /// How long the prompt stays up before the server expires it.
 const CALL_PROMPT_TIMEOUT_MS: u32 = 60_000;
 
-/// "Teams call detected — Record?" with a **Record** action button and a
+/// Offer a recording action per language and a
 /// clickable body, when the notification server advertises the `actions`
 /// capability; otherwise a plain notification (the tray hint is then the
 /// way to act on it). Gated by manual DND only — the per-feature opt-in is
@@ -243,9 +242,10 @@ fn show_call_prompt_blocking(app_label: &str, sound: bool) -> CallPromptResponse
     apply_sound(&mut notification, sound);
     if supports_actions {
         notification
-            .body("Record this call with Parley.")
+            .body("Record in Italian, or choose English for this call.")
             .action("default", "Open Parley")
-            .action("record", "Record");
+            .action("record", "Italian")
+            .action("record-en", "English");
     } else {
         notification.body("Open Parley's tray menu to record this call.");
     }
@@ -263,7 +263,8 @@ fn show_call_prompt_blocking(app_label: &str, sound: bool) -> CallPromptResponse
     let mut response = CallPromptResponse::Dismissed;
     handle.wait_for_action(|action| {
         response = match action {
-            "record" => CallPromptResponse::Record,
+            "record" => CallPromptResponse::Record(parley_core::languages::MEETING_DEFAULT),
+            "record-en" => CallPromptResponse::Record("en"),
             "default" => CallPromptResponse::Open,
             _ => CallPromptResponse::Dismissed,
         };
@@ -414,12 +415,21 @@ pub fn start_meeting_reminder_loop(cx: &mut App) {
             if let Some(pool) = pool {
                 let tick = io
                     .spawn(async move {
+                        let sources = parley_core::calendar::caldir::refresh_due(&pool).await;
                         let due = reminder_tick(pool, &mut already_notified).await;
-                        (already_notified, due)
+                        (already_notified, due, sources)
                     })
                     .await;
                 let due = match tick {
-                    Ok((notified, due)) => {
+                    Ok((notified, due, sources)) => {
+                        if let Some(sources) = sources {
+                            use crate::views::settings::SettingsCache;
+                            let _ = cx.update(|cx| {
+                                if cx.has_global::<SettingsCache>() {
+                                    cx.update_global::<SettingsCache, _>(|cache, _| cache.calendar_sources = sources);
+                                }
+                            });
+                        }
                         already_notified = notified;
                         due
                     }

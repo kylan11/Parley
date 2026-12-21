@@ -1,4 +1,4 @@
-//! "Calendar" settings page: ICS calendar sources — list, add, remove,
+//! "Calendar" settings page: calendar sources — list, add, remove,
 //! refresh, and last sync status/errors.
 //!
 //! Backed by `parley_core::calendar`: `CalendarRepository` for
@@ -31,8 +31,8 @@ pub fn page(view: &Entity<SettingsView>, cx: &mut Context<SettingsView>) -> Sett
         .icon(Icon::new(gpui_kit::assets::IconName::Calendar))
         .group(
             SettingGroup::new()
-                .title("ICS calendar sources")
-                .description("Public/private ICS feed URLs (Google Calendar \"secret address\", Outlook \"publish\" link, etc.) used to match meetings to calendar events.")
+                .title("Calendar sources")
+                .description("Add an ICS feed URL or caldir:// followed by a local calendar slug. Local calendars refresh automatically.")
                 .items(items),
         )
 }
@@ -47,7 +47,7 @@ fn add_source_item(view: &Entity<SettingsView>) -> SettingItem {
 
         let state = window.use_keyed_state(SharedString::from("calendar-add-source"), cx, |window, cx| {
             AddState {
-                url: cx.new(|cx| InputState::new(window, cx).placeholder("https://.../calendar.ics")),
+                url: cx.new(|cx| InputState::new(window, cx).placeholder("ICS URL or caldir://calendar")),
                 label: cx.new(|cx| InputState::new(window, cx).placeholder("Label (optional)")),
             }
         });
@@ -83,7 +83,7 @@ fn add_source_item(view: &Entity<SettingsView>) -> SettingItem {
             ))
             .into_any_element()
     })
-    .keywords(["add calendar", "ics", "calendar source"])
+    .keywords(["add calendar", "ics", "caldir", "calendar source"])
 }
 
 fn source_row_item(view: &Entity<SettingsView>, index: usize) -> SettingItem {

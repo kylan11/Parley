@@ -273,6 +273,7 @@ pub struct Replacement {
 #[derive(Debug, Clone)]
 pub struct Corrector {
     variants: Vec<Variant>,
+    live: bool,
 }
 
 /// Lowercase alphanumerics only (spaces and punctuation removed).
@@ -393,7 +394,16 @@ impl Corrector {
         }
         // Longer keys first, so "Kingfisher Cloud" beats "Kingfisher" on ties.
         variants.sort_by(|a, b| b.key.len().cmp(&a.key.len()));
-        (!variants.is_empty()).then_some(Self { variants })
+        (!variants.is_empty()).then_some(Self { variants, live: false })
+    }
+
+    pub fn live(vocabulary: &super::Glossary) -> Option<Self> {
+        if !vocabulary.correct_spellings {
+            return None;
+        }
+        let mut corrector = Self::new(&vocabulary.terms)?;
+        corrector.live = true;
+        Some(corrector)
     }
 
     fn match_window(&self, tokens: &[Token]) -> Option<(MatchQuality, &Variant, &'static str)> {
@@ -417,6 +427,16 @@ impl Corrector {
         let mut best: Option<(MatchQuality, &Variant, &'static str)> = None;
 
         for v in &self.variants {
+            // Short live segments lack context for fuzzy matches and inferred plurals.
+            if self.live {
+                if n == v.words && window_key == v.key {
+                    if v.canonical.ends_with('+') && normalize_key(&v.canonical) == v.key {
+                        continue;
+                    }
+                    return Some((MatchQuality::Exact, v, ""));
+                }
+                continue;
+            }
             let word_diff = n.abs_diff(v.words);
             let candidate = if window_key == v.key && word_diff <= 1 {
                 Some((MatchQuality::Exact, ""))
@@ -547,6 +567,18 @@ impl Corrector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_hints_are_opt_in_and_keep_similar_words_intact() {
+        let mut g = crate::glossary::Glossary::default();
+        g.terms.push(GlossaryTerm::new("Kubernetes".into(), "cooper netties".into()));
+        g.terms.push(GlossaryTerm::new("Vault".into(), String::new()));
+        assert!(Corrector::live(&g).is_none());
+        g.correct_spellings = true;
+        let c = Corrector::live(&g).unwrap();
+        assert_eq!(c.correct("Su cooper netties, vault."), "Su Kubernetes, Vault.");
+        assert_eq!(c.correct("fault, Kubernets"), "fault, Kubernets");
+    }
 
     fn corrector(terms: &[(&str, &str)]) -> Corrector {
         let terms: Vec<GlossaryTerm> = terms

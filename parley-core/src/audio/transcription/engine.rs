@@ -27,7 +27,7 @@ impl TranscriptionEngine {
 
     pub fn provider_name(&self) -> &str {
         match self {
-            Self::Whisper(_) => "Whisper (direct)",
+            Self::Whisper(_) => "T3 Code",
         }
     }
 }
@@ -36,7 +36,7 @@ impl TranscriptionEngine {
 pub async fn validate_transcription_model_ready(
     pool: Option<&sqlx::SqlitePool>,
 ) -> Result<(), String> {
-    info!("🔍 Validating Whisper model...");
+    info!("🔍 Checking T3 Code speech...");
 
     if let Err(init_error) = crate::whisper_engine::models::whisper_init().await {
         warn!("❌ Failed to initialize Whisper engine: {}", init_error);
@@ -49,13 +49,13 @@ pub async fn validate_transcription_model_ready(
     match crate::whisper_engine::models::whisper_validate_model_ready_with_config(pool).await {
         Ok(model_name) => {
             info!(
-                "✅ Whisper model validation successful: {} is ready",
+                "✅ T3 Code validation successful: {} is ready",
                 model_name
             );
             Ok(())
         }
         Err(e) => {
-            warn!("❌ Whisper model validation failed: {}", e);
+            warn!("❌ T3 Code validation failed: {}", e);
             Err(e)
         }
     }
@@ -67,7 +67,7 @@ pub async fn validate_transcription_model_ready(
 pub async fn get_or_init_transcription_engine(
     pool: Option<&sqlx::SqlitePool>,
 ) -> Result<TranscriptionEngine, String> {
-    info!("🎤 Initializing Whisper transcription engine");
+    info!("🎤 Connecting to T3 Code speech");
     let whisper_engine = get_or_init_whisper(pool).await?;
     Ok(TranscriptionEngine::Whisper(whisper_engine))
 }

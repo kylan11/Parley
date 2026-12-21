@@ -1,12 +1,4 @@
-//! "Custom vocabulary" group on the Transcription settings page (issue
-//! #83): add / edit / remove glossary terms (each with an optional
-//! "sounds like" hint), plus the two opt-in toggles (include speaker and
-//! attendee names; spelling correction) and a live preview of the
-//! sentence whisper will be prompted with.
-//!
-//! Backed by `parley_core::glossary` (one JSON blob in `app_settings`).
-//! Kept in its own `Global` rather than `SettingsCache` so the glossary
-//! loads/saves independently of the big settings batch in `state.rs`.
+//! Edit the local vocabulary for T3 transcription.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,13 +6,12 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
-    label::Label,
     setting::{SettingField, SettingGroup, SettingItem},
-    v_flex, ActiveTheme, Sizable as _,
+    Sizable as _,
 };
 use gpui_kit::*;
 
-use parley_core::glossary::{self, prompt, Glossary, GlossaryTerm};
+use parley_core::glossary::{self, Glossary, GlossaryTerm};
 
 use crate::app_state::AppServices;
 use crate::runtime::Io;
@@ -104,32 +95,9 @@ pub fn group(view: &Entity<SettingsView>, cx: &App) -> SettingGroup {
     for id in ids {
         items.push(term_row_item(view, id));
     }
-    items.push(preview_item());
     items.push(
         SettingItem::new(
-            "Include speaker and attendee names",
-            SettingField::switch(
-                |cx: &App| {
-                    cx.try_global::<GlossaryCache>()
-                        .map(|c| c.glossary.include_known_names)
-                        .unwrap_or(false)
-                },
-                {
-                    let view = view.clone();
-                    move |val: bool, cx: &mut App| {
-                        update(cx, &view, |g| g.include_known_names = val);
-                    }
-                },
-            ),
-        )
-        .description(
-            "Also prompt Whisper with saved voice-profile names and, for meetings linked to a calendar event, its attendees. Added after your own terms.",
-        )
-        .keywords(["glossary", "names", "attendees", "speakers"]),
-    );
-    items.push(
-        SettingItem::new(
-            "Correct near-miss spellings",
+            "Apply vocabulary corrections",
             SettingField::switch(
                 |cx: &App| {
                     cx.try_global::<GlossaryCache>()
@@ -145,7 +113,7 @@ pub fn group(view: &Entity<SettingsView>, cx: &App) -> SettingGroup {
             ),
         )
         .description(
-            "After transcribing, rewrite close misspellings of your terms (and their \"sounds like\" hints) to the exact spelling. Runs locally; never changes other words.",
+            "Live recordings match your terms and sounds-like hints locally. Changes apply from the next recording. Imported audio also uses fuzzy matching.",
         )
         .keywords(["glossary", "spelling", "correction"]),
     );
@@ -153,7 +121,7 @@ pub fn group(view: &Entity<SettingsView>, cx: &App) -> SettingGroup {
     SettingGroup::new()
         .title("Custom vocabulary")
         .description(
-            "Names, products and acronyms Whisper should spell your way. Applied when a meeting is refined after recording, retranscribed, or imported — not to the live transcript. Whisper only.",
+            "Use comma-separated spellings for words T3 mishears. Corrections apply to finalized segments, including the saved transcript.",
         )
         .items(items)
 }
@@ -340,40 +308,5 @@ fn term_row_item(view: &Entity<SettingsView>, id: String) -> SettingItem {
                     }),
             )
             .into_any_element()
-    })
-}
-
-/// Shows the exact sentence whisper will see (manual terms only — names
-/// are resolved per meeting) and how many terms didn't fit the budget.
-fn preview_item() -> SettingItem {
-    SettingItem::render(move |_options, _window, cx| {
-        let terms = cx
-            .try_global::<GlossaryCache>()
-            .map(|_| GlossaryCache::get(cx).term_strings())
-            .unwrap_or_default();
-        let muted = cx.theme().muted_foreground;
-
-        let (text, note) = match prompt::build_glossary_prompt(&terms, prompt::GLOSSARY_TOKEN_BUDGET) {
-            None => ("No terms yet.".to_string(), None),
-            Some(built) if built.dropped.is_empty() => (built.text, None),
-            Some(built) => (
-                built.text,
-                Some(format!(
-                    "{} term(s) don't fit Whisper's prompt (spelling correction still covers them): {}",
-                    built.dropped.len(),
-                    built.dropped.join(", ")
-                )),
-            ),
-        };
-
-        let mut col = v_flex()
-            .w_full()
-            .gap_1()
-            .child(Label::new("Whisper prompt preview").text_xs().text_color(muted))
-            .child(Label::new(text).text_sm());
-        if let Some(note) = note {
-            col = col.child(Label::new(note).text_xs().text_color(cx.theme().warning));
-        }
-        col.into_any_element()
     })
 }

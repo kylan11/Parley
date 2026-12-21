@@ -698,12 +698,6 @@ pub(crate) async fn run_batch_transcription(
     };
 
     let mut all_transcripts: Vec<BatchTranscript> = Vec::new();
-    let mut total_confidence = 0.0f32;
-    // Rolling tail of accepted text, fed as whisper's initial prompt so
-    // consecutive segments share decoder context (casing, punctuation,
-    // proper-noun consistency). Same mechanism as the live worker.
-    let mut context_tail = String::new();
-
     for (i, segment) in processable_segments.iter().enumerate() {
         if cancel_flag.load(Ordering::SeqCst) {
             return Err(anyhow!("Cancelled"));
@@ -722,65 +716,14 @@ pub(crate) async fn run_batch_transcription(
             continue;
         }
 
-        // Custom-vocabulary glossary (issue #83) leads the prompt; the
-        // rolling context tail fills whatever budget is left. With an empty
-        // glossary this is exactly the old tail-only prompt.
-        let prompt = glossary.compose_prompt(&context_tail);
-        let (text, conf, _) = whisper_engine
-            .transcribe_audio_with_confidence(segment.samples.clone(), language.clone(), prompt)
-            .await
-            .map_err(|e| anyhow!("Whisper transcription failed on segment {}: {}", i, e))?;
-
-        // Same hallucination screen as the live path.
-        if crate::audio::transcription::worker::is_likely_hallucination(&text, conf) {
-            debug!(
-                "Segment {}/{}: dropping likely hallucination '{}' (conf={:.2})",
-                i + 1,
-                processable_count,
-                text.trim(),
-                conf
-            );
+        let text = whisper_engine.transcribe(&segment.samples, language.clone(), false).await?;
+        if crate::audio::transcription::worker::is_likely_hallucination(&text, 1.0) {
             continue;
         }
-
-        // Drop any regurgitated glossary sentence and, if enabled, fix
-        // near-miss spellings of glossary terms. Done before the text joins
-        // the context tail, so later segments are conditioned on the
-        // corrected spelling.
         let text = glossary.clean_output(&text);
 
         let trimmed = text.trim();
         if !trimmed.is_empty() {
-            if !context_tail.is_empty() {
-                context_tail.push(' ');
-            }
-            context_tail.push_str(trimmed);
-            if context_tail.len() > 600 {
-                let cut = context_tail.len() - 600;
-                let boundary = context_tail
-                    .char_indices()
-                    .map(|(idx, _)| idx)
-                    .find(|&idx| idx >= cut)
-                    .unwrap_or(0);
-                context_tail = context_tail.split_off(boundary);
-            }
-            debug!(
-                "Segment {}/{}: {:.1}s, conf={:.2}, text='{}'",
-                i + 1,
-                processable_count,
-                segment_duration_sec,
-                conf,
-                if trimmed.len() > 80 {
-                    let mut end = 80;
-                    while !trimmed.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    &trimmed[..end]
-                } else {
-                    trimmed
-                }
-            );
-
             // The transcript's position in the output is its sequence id —
             // computed BEFORE the push so the diarizer history records the
             // same id the saved row will carry.
@@ -819,7 +762,6 @@ pub(crate) async fn run_batch_transcription(
                 sequence_id,
                 source,
             });
-            total_confidence += conf;
         } else {
             debug!(
                 "Segment {}/{}: {:.1}s — empty transcription",
@@ -831,15 +773,7 @@ pub(crate) async fn run_batch_transcription(
     }
 
     let transcribed_count = all_transcripts.len();
-    let avg_confidence = if transcribed_count > 0 {
-        total_confidence / transcribed_count as f32
-    } else {
-        0.0
-    };
-    info!(
-        "Transcription complete: {} segments transcribed out of {}, avg confidence: {:.2}",
-        transcribed_count, processable_count, avg_confidence
-    );
+    info!("T3 Code transcribed {transcribed_count} of {processable_count} segments");
 
     if cancel_flag.load(Ordering::SeqCst) {
         return Err(anyhow!("Cancelled"));

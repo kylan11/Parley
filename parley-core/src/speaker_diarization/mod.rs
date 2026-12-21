@@ -422,9 +422,8 @@ impl Diarizer {
     ///
     /// [`process`]: Diarizer::process
     pub fn speaker_turns(&self, samples_16k: &[f32]) -> Vec<SpeakerTurn> {
-        /// 1s analysis window at 16 kHz — CAM++'s reliable minimum.
-        const WIN: usize = 16_000;
-        /// Don't attempt a split below 2s (can't hold two speakers reliably).
+        // Short speaker windows split continuous speech into isolated words.
+        const WIN: usize = 3 * 16_000;
         const MIN_TOTAL: usize = 2 * WIN;
 
         let n = samples_16k.len();

@@ -5,7 +5,7 @@
 //!
 //! - **Off** — the detector isn't running at all.
 //! - **Notify** (default) — a "Teams call detected — Record?" notification
-//!   with a Record action (clicking the body opens the Recording view), plus
+//!   with recording language actions and a link to the Recording view, plus
 //!   a "Record … call" item in the tray menu while the call lasts.
 //! - **Auto-record** — start recording straight away, titled after the
 //!   calendar event in progress (and linked to it) if there is one, with a
@@ -177,7 +177,7 @@ fn on_detected(cx: &mut App, app: MeetingAppEvent) {
         match prefs.meeting_autodetect {
             MeetingAutoDetect::Off => {}
             MeetingAutoDetect::AutoRecord => {
-                let _ = cx.update(|cx| record_call(cx, app, true));
+                let _ = cx.update(|cx| record_call(cx, app, true, parley_core::languages::MEETING_DEFAULT));
             }
             MeetingAutoDetect::Notify => {
                 let label = call_label(&app);
@@ -186,7 +186,11 @@ fn on_detected(cx: &mut App, app: MeetingAppEvent) {
                     .await
                     .unwrap_or(CallPromptResponse::Dismissed);
                 let _ = cx.update(|cx| match response {
-                    CallPromptResponse::Record => record_call(cx, app, false),
+                    CallPromptResponse::Record(language) => {
+                        if cx.global::<DetectState>().active_calls.contains(&app) {
+                            record_call(cx, app, false, language);
+                        }
+                    }
                     CallPromptResponse::Open => {
                         crate::tray::open_parley(cx);
                         navigate(Route::Recording, cx);
@@ -258,7 +262,7 @@ fn on_recording_stopped(cx: &mut App, event: &CoreEvent) {
 /// calendar event in progress, or a placeholder title. `announce` shows the
 /// "recording started" notification (auto-record; a user-clicked Record
 /// doesn't need telling).
-pub fn record_call(cx: &mut App, app: MeetingAppEvent, announce: bool) {
+pub fn record_call(cx: &mut App, app: MeetingAppEvent, announce: bool, language: &'static str) {
     let services = AppServices::global(cx);
     let io = services.io.clone();
     let ctx = services.recording_context();
@@ -290,6 +294,7 @@ pub fn record_call(cx: &mut App, app: MeetingAppEvent, announce: bool) {
                         mic_device_name: None,
                         system_device_name: None,
                         meeting_name: Some(title.clone()),
+                        language: Some(language),
                     },
                 )
                 .await?;

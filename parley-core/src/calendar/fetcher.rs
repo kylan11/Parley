@@ -27,6 +27,13 @@ pub struct OccurrenceForUpsert {
 /// (those carrying RECURRENCE-ID) so the caller can store both and
 /// let the unique constraint resolve override-vs-generated conflicts.
 pub async fn fetch_and_expand(url: &str) -> Result<Vec<OccurrenceForUpsert>> {
+    let now = Utc::now();
+    let from = now - Duration::days(WINDOW_BACK_DAYS);
+    let to = now + Duration::days(WINDOW_FORWARD_DAYS);
+    if let Some(slug) = url.strip_prefix("caldir://") {
+        return super::caldir::fetch(slug, from, to).await;
+    }
+
     let client = reqwest::Client::builder()
         .timeout(StdDuration::from_secs(30))
         .user_agent("Parley/0.4 (+https://github.com/Hankanman/Parley)")
@@ -39,10 +46,6 @@ pub async fn fetch_and_expand(url: &str) -> Result<Vec<OccurrenceForUpsert>> {
     }
     let body = resp.text().await.context("reading ICS body")?;
     let masters = parser::parse_ics(&body)?;
-
-    let now = Utc::now();
-    let from = now - Duration::days(WINDOW_BACK_DAYS);
-    let to = now + Duration::days(WINDOW_FORWARD_DAYS);
 
     // Split into master events (no RECURRENCE-ID) and overrides.
     let (overrides, masters): (Vec<_>, Vec<_>) =

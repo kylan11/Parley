@@ -6,6 +6,7 @@
 
 /// Code for automatic language detection.
 pub const AUTO: &str = "auto";
+pub const MEETING_DEFAULT: &str = "it";
 
 /// `(code, English name)`: auto-detect first, then every Whisper language
 /// sorted by name.

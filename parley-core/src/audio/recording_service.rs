@@ -255,7 +255,7 @@ fn subscribe_transcript_persistence(meeting_id: String) {
             audio_end_time: Some(update.audio_end_time),
             duration: Some(update.duration),
             display_time: Some(update.timestamp.clone()), // Use wall-clock timestamp for display
-            confidence: Some(update.confidence),
+            confidence: update.confidence,
             sequence_id: Some(update.sequence_id),
             speaker: update.speaker.clone(),
             voice_profile_id: update.voice_profile_id.clone(),
@@ -362,8 +362,7 @@ fn replay_buffered_segments(
 // ============================================================================
 
 /// Post-meeting improvement passes, run after a recording's row and
-/// folder exist (shells call this in the background once `recording-stopped`
-/// arrives with a `meeting_id` and `folder_path`):
+/// folder exist:
 /// 1. speaker refinement over the meeting's stored embeddings, then
 /// 2. the auto-refine re-transcription pass (skips itself when no
 ///    higher-accuracy model is downloaded).
@@ -371,7 +370,7 @@ fn replay_buffered_segments(
 /// Never fails the caller: a refinement error is logged and leaves the
 /// labels as recorded, and never blocks the transcription pass — they're
 /// independent improvements to the same meeting.
-pub async fn post_meeting_refine(
+async fn post_meeting_refine(
     ctx: RecordingContext,
     meeting_id: String,
     meeting_folder_path: String,
@@ -425,6 +424,7 @@ pub struct TranscriptionStatus {
 /// the same flow modulo how devices are resolved, so it's one function
 /// parameterised on that instead of two near-duplicates.
 pub struct StartRequest {
+    pub language: Option<&'static str>,
     pub mic_device_name: Option<String>,
     pub system_device_name: Option<String>,
     pub meeting_name: Option<String>,
@@ -707,11 +707,16 @@ pub async fn start(
         Err(e) => warn!("Speaker diarizer init failed: {}", e),
     }
 
-    // Start optimized parallel transcription task and store handle
+    // Keep the language with this recording until both workers have drained.
+    let language = req.language.map(str::to_owned)
+        .or_else(crate::utils::get_language_preference_internal)
+        .unwrap_or_else(|| crate::languages::MEETING_DEFAULT.to_owned());
+    info!("Meeting transcription language: {language}");
     let task_handle = transcription::start_transcription_task(
         ctx.sink.clone(),
         ctx.pool.clone(),
         transcription_receiver,
+        language.clone(),
     );
     {
         let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
@@ -721,7 +726,7 @@ pub async fn start(
     // Start the streaming-partial preview task (best-effort, additive to the
     // final path). Detached — it ends when the pipeline drops its sender.
     if let Some(rx) = partial_receiver {
-        transcription::start_partial_decode_task(ctx.sink.clone(), rx);
+        transcription::start_partial_decode_task(ctx.sink.clone(), rx, language);
     }
 
     // Persist every finished segment for this session (SQLite writer +
@@ -1077,7 +1082,7 @@ pub async fn stop(ctx: RecordingContext, _args: RecordingArgs) -> Result<(), Str
             warn!("⚠️ No Whisper engine found to unload model");
         }
     } else {
-        info!("🧠 All transcript chunks processed. Keeping Whisper model resident for the next recording.");
+        info!("🧠 All transcript chunks processed. T3 Code manages model residency.");
     }
 
     // Step 4: Finalize recording state and cleanup resources safely
@@ -1214,6 +1219,11 @@ pub async fn stop(ctx: RecordingContext, _args: RecordingArgs) -> Result<(), Str
     // Canonical state machine: Finalising -> Idle, now that
     // `recording-stopped` has been emitted.
     emit_phase(ctx.sink.as_ref(), RecordingPhase::Idle);
+
+    // A window closed to the tray has no recording view to start the summary.
+    if let (Some(id), Some(folder)) = (meeting_id_for_stop, folder_path_str) {
+        tokio::spawn(post_meeting_refine(ctx, id, folder));
+    }
 
     info!("🎉 Recording stopped successfully with ZERO transcript chunks lost");
     Ok(())

@@ -272,6 +272,7 @@ fn start_recording_from_tray(cx: &mut App) {
             ctx,
             hooks,
             StartRequest {
+                language: None,
                 mic_device_name: None,
                 system_device_name: None,
                 meeting_name: None,
@@ -361,7 +362,7 @@ pub fn install(cx: &mut App) -> gpui_tray::Result<()> {
     cx.on_action(|_: &TrayRecordDetectedCall, cx: &mut App| {
         if let Some(call) = crate::meeting_detect::active_call(cx) {
             log::info!("tray: record detected {} call", call.app_name);
-            crate::meeting_detect::record_call(cx, call, false);
+            crate::meeting_detect::record_call(cx, call, false, parley_core::languages::MEETING_DEFAULT);
         }
     });
     cx.on_action(|_: &TrayOpenParley, cx: &mut App| {

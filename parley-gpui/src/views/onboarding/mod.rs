@@ -109,10 +109,8 @@ impl OnboardingView {
         let recommended_model =
             summary_service::get_recommended_model().unwrap_or_else(|_| "gemma3:1b".to_string());
 
-        // Preselect the desktop locale's language (auto-detect if Whisper
-        // doesn't know it).
         let languages = parley_core::languages::WHISPER_LANGUAGES;
-        let preselect = parley_core::languages::system_default();
+        let preselect = parley_core::languages::MEETING_DEFAULT;
         let lang_items: Vec<LangOption> = languages
             .iter()
             .map(|(code, name)| LangOption { code: (*code).into(), label: (*name).into() })

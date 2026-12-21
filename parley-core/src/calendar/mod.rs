@@ -1,4 +1,5 @@
 pub mod autolink;
+pub mod caldir;
 pub mod fetcher;
 pub mod models;
 pub mod parser;
@@ -9,7 +10,7 @@ pub mod snapshot;
 use repository::CalendarRepository;
 use sqlx::SqlitePool;
 
-/// Re-fetch one calendar source's ICS feed, replace its stored events, and
+/// Re-fetch one calendar source, replace its stored events, and
 /// record the outcome (`last_fetched_at`/`last_error`) on the source row.
 /// Returns the number of events stored on success.
 ///
@@ -45,7 +46,7 @@ pub async fn refresh_source(pool: &SqlitePool, source_id: &str) -> Result<usize,
 }
 
 /// Validate and normalize a calendar source URL: trims whitespace, rejects
-/// empty/non-`http(s)`/`webcal` URLs, and rewrites `webcal://` to
+/// empty or unsupported URLs, and rewrites `webcal://` to
 /// `https://` (the scheme calendar publishers use to mean "open in your
 /// calendar app", which just maps to an https fetch here).
 ///
@@ -56,11 +57,15 @@ pub fn normalize_calendar_url(url: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("Calendar URL cannot be empty".to_string());
     }
+    if let Some(slug) = trimmed.strip_prefix("caldir://") {
+        caldir::validate(slug).map_err(|e| e.to_string())?;
+        return Ok(trimmed.to_owned());
+    }
     if !(trimmed.starts_with("http://")
         || trimmed.starts_with("https://")
         || trimmed.starts_with("webcal://"))
     {
-        return Err("Calendar URL must start with http(s):// or webcal://".to_string());
+        return Err("Calendar URL must start with http(s)://, webcal:// or caldir://".to_string());
     }
     let normalized = if let Some(rest) = trimmed.strip_prefix("webcal://") {
         format!("https://{}", rest)

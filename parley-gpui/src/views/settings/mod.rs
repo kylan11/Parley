@@ -17,6 +17,7 @@ mod model_utils;
 mod notifications;
 mod recording;
 mod state;
+pub(crate) use state::SettingsCache;
 mod summary;
 mod transcription;
 

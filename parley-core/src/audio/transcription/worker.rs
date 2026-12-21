@@ -68,7 +68,7 @@ pub struct TranscriptUpdate {
     pub sequence_id: u64,
     pub chunk_start_time: f64, // Legacy field, kept for compatibility
     pub is_partial: bool,
-    pub confidence: f32,
+    pub confidence: Option<f32>,
     // Recording-relative timestamps for playback sync
     pub audio_start_time: f64, // Seconds from recording start (e.g., 125.3)
     pub audio_end_time: f64,   // Seconds from recording start (e.g., 128.6)
@@ -164,6 +164,7 @@ pub fn start_transcription_task(
     sink: SharedEventSink,
     pool: Option<sqlx::SqlitePool>,
     mut receiver: tokio::sync::mpsc::UnboundedReceiver<AudioChunk>,
+    language: String,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         info!("🚀 Starting transcription task (serial, ordered emission)");
@@ -176,6 +177,13 @@ pub fn start_transcription_task(
         // once the receive loop has fully drained. See
         // `whisper_engine::lease` for the full rationale.
         let _live_engine_lease = crate::whisper_engine::LIVE_ENGINE_LEASE.acquire_live();
+
+        let corrector = if let Some(pool) = pool.as_ref() {
+            let vocabulary = crate::glossary::load(pool).await;
+            crate::glossary::correction::Corrector::live(&vocabulary)
+        } else {
+            None
+        };
 
         let engine = match super::engine::get_or_init_transcription_engine(pool.as_ref()).await {
             Ok(engine) => engine,
@@ -250,7 +258,7 @@ pub fn start_transcription_task(
                 },
             };
 
-            process_chunk(&engine, item, &sink, &mut echo_dedup).await;
+            process_chunk(&engine, item, &sink, &mut echo_dedup, corrector.as_ref(), &language).await;
             processed += 1;
         }
 
@@ -267,6 +275,8 @@ async fn process_chunk(
     item: PendingChunk,
     sink: &dyn crate::events::EventSink,
     echo_dedup: &mut EchoDedup,
+    corrector: Option<&crate::glossary::correction::Corrector>,
+    language: &str,
 ) {
     let PendingChunk { chunk, embedding } = item;
 
@@ -306,7 +316,7 @@ async fn process_chunk(
         };
 
     let (transcript, confidence_opt, is_partial) =
-        match transcribe_chunk_with_provider(engine, chunk, sink, None).await {
+        match transcribe_chunk_with_provider(engine, chunk, sink, language).await {
             Ok(result) => result,
             Err(e) => {
                 match e {
@@ -325,6 +335,11 @@ async fn process_chunk(
                 return;
             }
         };
+
+    let transcript = match corrector {
+        Some(c) => c.correct(&transcript),
+        None => transcript,
+    };
 
     // Provider-aware confidence threshold
     let confidence_threshold = match engine {
@@ -464,7 +479,7 @@ async fn process_chunk(
         sequence_id,
         chunk_start_time: chunk_timestamp, // Legacy compatibility
         is_partial,
-        confidence: confidence_opt.unwrap_or(0.85), // Default for providers without confidence
+        confidence: confidence_opt,
         audio_start_time,
         audio_end_time,
         duration: chunk_duration,
@@ -543,7 +558,7 @@ async fn transcribe_chunk_with_provider(
     engine: &TranscriptionEngine,
     chunk: AudioChunk,
     sink: &dyn crate::events::EventSink,
-    context_prompt: Option<String>,
+    language: &str,
 ) -> std::result::Result<(String, Option<f32>, bool), TranscriptionError> {
     // Convert to 16kHz mono for transcription
     let transcription_data = if chunk.sample_rate != 16000 {
@@ -606,29 +621,11 @@ async fn transcribe_chunk_with_provider(
     // Transcribe using the appropriate engine (with improved error handling)
     match engine {
         TranscriptionEngine::Whisper(whisper_engine) => {
-            // Get language preference from global state
-            let language = crate::utils::get_language_preference_internal();
-
-            match whisper_engine
-                .transcribe_audio_with_confidence(speech_samples, language, context_prompt)
-                .await
-            {
-                Ok((text, confidence, is_partial)) => {
-                    let cleaned_text = text.trim().to_string();
-                    if cleaned_text.is_empty() {
-                        return Ok((String::new(), Some(confidence), is_partial));
-                    }
-
-                    info!(
-                        "Whisper transcription complete for chunk {}: '{}' (confidence: {:.2}, partial: {})",
-                        chunk.chunk_id, cleaned_text, confidence, is_partial
-                    );
-
-                    Ok((cleaned_text, Some(confidence), is_partial))
-                }
+            match whisper_engine.transcribe(&speech_samples, Some(language.to_owned()), false).await {
+                Ok(text) => Ok((text, None, false)),
                 Err(e) => {
                     error!(
-                        "Whisper transcription failed for chunk {}: {}",
+                        "T3 Code transcription failed for chunk {}: {}",
                         chunk.chunk_id, e
                     );
 
