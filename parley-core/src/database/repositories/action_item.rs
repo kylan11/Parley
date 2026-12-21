@@ -15,6 +15,69 @@ use chrono::Utc;
 use sqlx::{Error as SqlxError, SqlitePool};
 use uuid::Uuid;
 
+/// Identifies a single extraction, including retries on the same summary.
+pub(crate) struct ExtractionPass(Uuid);
+
+impl ExtractionPass {
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+
+    pub fn pending(&self) -> serde_json::Value {
+        serde_json::json!({"version": 1, "pass": self.0.to_string(), "status": "pending"})
+    }
+
+    pub async fn begin_retry(pool: &SqlitePool, meeting_id: &str) -> Result<Self, SqlxError> {
+        let pass = Self::new();
+        let updated = sqlx::query(
+            "UPDATE summary_processes
+             SET result = json_set(json_remove(result, '$.actions_pending'),
+                                   '$.action_extraction', json(?)), updated_at = ?
+             WHERE meeting_id = ? AND status = 'completed' AND json_type(result) = 'object'",
+        )
+        .bind(pass.pending().to_string())
+        .bind(Utc::now())
+        .bind(meeting_id)
+        .execute(pool)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(SqlxError::RowNotFound);
+        }
+        Ok(pass)
+    }
+
+    async fn finish(
+        &self,
+        db: &mut sqlx::SqliteConnection,
+        meeting_id: &str,
+        status: &str,
+    ) -> Result<(), SqlxError> {
+        let updated = sqlx::query(
+            "UPDATE summary_processes
+             SET result = json_set(result, '$.action_extraction.status', ?), updated_at = ?
+             WHERE meeting_id = ? AND status = 'completed'
+               AND json_extract(result, '$.action_extraction.version') = 1
+               AND json_extract(result, '$.action_extraction.pass') = ?
+               AND json_extract(result, '$.action_extraction.status') = 'pending'",
+        )
+        .bind(status)
+        .bind(Utc::now())
+        .bind(meeting_id)
+        .bind(self.0.to_string())
+        .execute(db)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(SqlxError::Protocol("extraction superseded".into()));
+        }
+        Ok(())
+    }
+
+    pub async fn fail(&self, pool: &SqlitePool, meeting_id: &str) -> Result<(), SqlxError> {
+        self.finish(&mut *pool.acquire().await?, meeting_id, "failed")
+            .await
+    }
+}
+
 /// Columns of `action_items` in the order [`ActionItem`] declares them.
 const ACTION_ITEM_COLUMNS: &str = "id, meeting_id, text, assignee, due_hint, status, source, \
      external_ref, source_start_secs, source_end_secs, source_quote, created_at, updated_at, \
@@ -280,13 +343,24 @@ impl ActionItemsRepository {
     /// external tracker link stays valid.
     ///
     /// Returns the number of rows written.
-    pub async fn replace_summary_items(
+    pub(crate) async fn replace_summary_items(
         pool: &SqlitePool,
         meeting_id: &str,
+        pass: &ExtractionPass,
         items: &[NewActionItem],
+        from_transcript: bool,
     ) -> Result<usize, SqlxError> {
         let now = Utc::now().to_rfc3339();
         let mut tx = pool.begin().await?;
+
+        // Claim the current pass before deleting anything. Readers see the new
+        // status and every item together, or neither if any insert fails.
+        let status = if from_transcript {
+            "completed"
+        } else {
+            "failed"
+        };
+        pass.finish(&mut tx, meeting_id, status).await?;
 
         // Carry-over state from the extraction we're about to replace.
         let previous = sqlx::query_as::<_, ActionItem>(&format!(

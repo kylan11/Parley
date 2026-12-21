@@ -2,7 +2,7 @@ use crate::database::models::SummaryProcess;
 use chrono::Utc;
 use serde_json::Value;
 use sqlx::SqlitePool;
-use tracing::{error, info as log_info};
+use tracing::info as log_info;
 
 pub struct SummaryProcessesRepository;
 
@@ -40,16 +40,27 @@ impl SummaryProcessesRepository {
             return Ok(false);
         }
 
-        let result_json = serde_json::to_string(summary);
-        if result_json.is_err() {
-            error!("Can't convert the json to string for saving to Database");
-            transaction.rollback().await?;
-            return Ok(false);
+        // A markdown edit must not erase a running pass or restore stale metadata.
+        let prior: Option<String> =
+            sqlx::query_scalar("SELECT result FROM summary_processes WHERE meeting_id = ?")
+                .bind(meeting_id)
+                .fetch_optional(&mut *transaction)
+                .await?
+                .flatten();
+        let mut edited = summary.clone();
+        if let Some(fields) = edited.as_object_mut() {
+            let stored = prior.and_then(|json| serde_json::from_str::<Value>(&json).ok());
+            for key in ["action_extraction", "failed_chunks"] {
+                fields.remove(key);
+                if let Some(value) = stored.as_ref().and_then(|result| result.get(key)) {
+                    fields.insert(key.into(), value.clone());
+                }
+            }
         }
         let now = Utc::now();
 
         sqlx::query("UPDATE summary_processes SET result = ?, updated_at = ? WHERE meeting_id = ?")
-            .bind(&result_json.unwrap())
+            .bind(edited.to_string())
             .bind(now)
             .bind(meeting_id)
             .execute(&mut *transaction)

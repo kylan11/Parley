@@ -284,7 +284,9 @@ impl SummaryService {
                     result_json["failed_chunks"] = serde_json::json!(output.failed_chunks);
                 }
 
-                // Update database with completed status
+                // Keep the summary visible while consumers wait for its own extraction pass.
+                let pass = crate::database::repositories::action_item::ExtractionPass::new();
+                result_json["action_extraction"] = pass.pending();
                 if let Err(e) = SummaryProcessesRepository::update_process_completed(
                     &pool,
                     &meeting_id,
@@ -332,14 +334,20 @@ impl SummaryService {
                     let (sink, pool, meeting_id) = (sink.clone(), pool.clone(), meeting_id.clone());
                     let (provider, model) = (model_provider.clone(), model_name.clone());
                     tokio::spawn(async move {
-                        crate::summary::transcript_action_items::extract_and_log(
-                            &sink,
-                            &pool,
-                            &meeting_id,
-                            &provider,
-                            &model,
-                        )
-                        .await;
+                        if let Err(error) =
+                            crate::summary::transcript_action_items::extract_for_pass(
+                                &sink,
+                                &pool,
+                                &meeting_id,
+                                &provider,
+                                &model,
+                                pass,
+                                None,
+                            )
+                            .await
+                        {
+                            warn!("Transcript extraction failed for {meeting_id}: {error}");
+                        }
                         crate::export::folder_sync::sync_after_summary(&pool, &meeting_id).await;
                     });
                 }

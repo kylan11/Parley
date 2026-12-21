@@ -14,7 +14,7 @@
 
 use crate::database::models::Transcript;
 use crate::database::repositories::action_item::{
-    normalize_text_key, ActionItemsRepository, NewActionItem,
+    normalize_text_key, ActionItemsRepository, ExtractionPass, NewActionItem,
 };
 use crate::events::{EventSink, EventSinkExt};
 use crate::summary::action_extraction::parse_action_items;
@@ -69,16 +69,90 @@ impl Segment {
     }
 }
 
-/// Extract action items from `meeting_id`'s stored transcript segments and
-/// replace the meeting's extractor-owned items. Emits `action-items-extracted`
-/// and returns the number stored. Errors if the meeting has no transcript.
-pub async fn extract_from_transcript(
+/// Only an explicit retry can use the markdown fallback for a meeting without audio.
+pub async fn reextract(
     sink: &dyn EventSink,
     pool: &SqlitePool,
     meeting_id: &str,
     provider_name: &str,
     model_name: &str,
+    markdown: &str,
 ) -> Result<usize, String> {
+    let pass = ExtractionPass::begin_retry(pool, meeting_id)
+        .await
+        .map_err(|e| format!("cannot start extraction: {e}"))?;
+    extract_for_pass(
+        sink,
+        pool,
+        meeting_id,
+        provider_name,
+        model_name,
+        pass,
+        Some(markdown),
+    )
+    .await
+}
+
+pub(crate) async fn extract_for_pass(
+    sink: &dyn EventSink,
+    pool: &SqlitePool,
+    meeting_id: &str,
+    provider_name: &str,
+    model_name: &str,
+    pass: ExtractionPass,
+    fallback: Option<&str>,
+) -> Result<usize, String> {
+    let result = async {
+        let extracted = transcript_items(pool, meeting_id, provider_name, model_name).await?;
+        let from_transcript = extracted.is_some();
+        let items = match (extracted, fallback) {
+            (Some(items), _) => items,
+            (None, Some(markdown)) => {
+                super::action_extraction::extract_from_summary(
+                    pool,
+                    markdown,
+                    provider_name,
+                    model_name,
+                )
+                .await?
+            }
+            (None, None) => return Err("no transcript segments to extract from".to_string()),
+        };
+        ActionItemsRepository::replace_summary_items(
+            pool,
+            meeting_id,
+            &pass,
+            &items,
+            from_transcript,
+        )
+        .await
+        .map_err(|e| format!("failed to store action items: {e}"))
+    }
+    .await;
+
+    match &result {
+        Ok(count) => {
+            info!("Extraction stored {count} action item(s) for {meeting_id}");
+            let _ = sink.emit_event(
+                "action-items-extracted",
+                &serde_json::json!({ "meeting_id": meeting_id, "count": count }),
+            );
+        }
+        Err(_) => {
+            if let Err(error) = pass.fail(pool, meeting_id).await {
+                warn!("Could not mark extraction failed for {meeting_id}: {error}");
+            }
+        }
+    }
+    result
+}
+
+async fn transcript_items(
+    pool: &SqlitePool,
+    meeting_id: &str,
+    provider_name: &str,
+    model_name: &str,
+) -> Result<Option<Vec<NewActionItem>>, String> {
     let rows = sqlx::query_as::<_, Transcript>(
         "SELECT * FROM transcripts WHERE meeting_id = ? \
          ORDER BY COALESCE(audio_start_time, 0.0), sequence_id",
@@ -100,7 +174,7 @@ pub async fn extract_from_transcript(
         .collect();
 
     if segments.is_empty() {
-        return Err("no transcript segments to extract from".to_string());
+        return Ok(None);
     }
 
     let app_data_dir = crate::paths::app_data_dir().ok();
@@ -116,7 +190,7 @@ pub async fn extract_from_transcript(
 
     let mut collected: Vec<NewActionItem> = Vec::new();
     for window in &windows {
-        collected.extend(extract_window(&config, window, &context).await);
+        collected.extend(extract_window(&config, window, &context).await?);
     }
 
     // Owners must be participants; due dates can't predate the meeting or
@@ -128,32 +202,7 @@ pub async fn extract_from_transcript(
         .collect::<Vec<_>>()
         .join("\n");
     context.check_items(&mut deduped, Some(&transcript));
-    let count = ActionItemsRepository::replace_summary_items(pool, meeting_id, &deduped)
-        .await
-        .map_err(|e| format!("failed to store action items: {e}"))?;
-
-    info!("Transcript extraction stored {count} action item(s) for {meeting_id}");
-    let _ = sink.emit_event(
-        "action-items-extracted",
-        &serde_json::json!({ "meeting_id": meeting_id, "count": count }),
-    );
-    Ok(count)
-}
-
-/// [`extract_from_transcript`] with the outcome logged rather than returned,
-/// for the summary-completion path (see `service.rs`), which runs it in the
-/// background and has no one to report to.
-pub async fn extract_and_log(
-    sink: &dyn EventSink,
-    pool: &SqlitePool,
-    meeting_id: &str,
-    provider_name: &str,
-    model_name: &str,
-) {
-    match extract_from_transcript(sink, pool, meeting_id, provider_name, model_name).await {
-        Ok(count) => info!("Transcript action-item extraction finished for {meeting_id}: {count}"),
-        Err(e) => warn!("Transcript action-item extraction failed for {meeting_id}: {e}"),
-    }
+    Ok(Some(deduped))
 }
 
 /// Run one extraction pass over a single window: render the segments, call the
@@ -164,23 +213,15 @@ pub(crate) async fn extract_window(
     config: &LlmConfig,
     window: &[Segment],
     context: &MeetingContext,
-) -> Vec<NewActionItem> {
+) -> Result<Vec<NewActionItem>, String> {
     let user_prompt = format!(
         "{}Transcript:\n\n{}",
         context.prompt_block(),
         render_window(window)
     );
-    let response = match generate_summary(config, SYSTEM_PROMPT, &user_prompt, None, None).await {
-        Ok(r) => r,
-        Err(e) => {
-            warn!("Action-item extraction window failed: {e}");
-            return Vec::new();
-        }
-    };
-
-    let Some(items) = parse_action_items(&response) else {
-        return Vec::new();
-    };
+    let response = generate_summary(config, SYSTEM_PROMPT, &user_prompt, None, None).await?;
+    let items =
+        parse_action_items(&response).ok_or_else(|| "invalid action item response".to_string())?;
 
     let mut out = Vec::new();
     for mut item in items {
@@ -206,7 +247,7 @@ pub(crate) async fn extract_window(
             Grounding::Hallucinated => debug_drop(&item),
         }
     }
-    out
+    Ok(out)
 }
 
 /// True when `text` is the transcript sentence echoed back verbatim rather than

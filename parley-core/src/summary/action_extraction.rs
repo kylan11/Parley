@@ -24,15 +24,12 @@
 //! "N/A"`, or hand back a list of plain strings. All of those are handled; what
 //! can't be parsed produces zero items and a log line, never a partial write.
 
-use crate::database::repositories::action_item::{
-    normalize_text_key, ActionItemsRepository, NewActionItem,
-};
-use crate::events::{EventSink, EventSinkExt};
+use crate::database::repositories::action_item::{normalize_text_key, NewActionItem};
 use crate::summary::llm_client::{generate_summary, LlmConfig};
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::SqlitePool;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 /// Ceiling on items stored from one extraction. A well-behaved model returns a
 /// handful; a looping one can emit hundreds of near-duplicates, and writing
@@ -145,13 +142,27 @@ pub(crate) fn parse_action_items(raw: &str) -> Option<Vec<NewActionItem>> {
     // wrapping it under some key ({"action_items": [...]}, {"items": [...]}).
     if let Ok(value) = serde_json::from_str::<Value>(&cleaned) {
         if let Some(items) = elements_from_value(&value) {
-            return Some(normalize_elements(items));
+            return validated_items(items);
         }
     }
 
     // Otherwise the array is embedded in prose ("Here are the items: [...]").
     let slice = find_json_array(&cleaned)?;
     let elements = serde_json::from_str::<Vec<RawElement>>(slice).ok()?;
+    validated_items(elements)
+}
+
+fn validated_items(elements: Vec<RawElement>) -> Option<Vec<NewActionItem>> {
+    // A malformed element must not turn a partial response into a successful pass.
+    for element in &elements {
+        let text = match element {
+            RawElement::Text(text) => text,
+            RawElement::Object(item) => item.text.as_ref()?,
+        };
+        if text.trim().is_empty() {
+            return None;
+        }
+    }
     Some(normalize_elements(elements))
 }
 
@@ -395,26 +406,13 @@ pub(crate) fn is_generic_speaker_label(s: &str) -> bool {
     rest.is_empty() || rest.chars().all(|c| c.is_ascii_digit())
 }
 
-/// Extract action items from `summary_markdown` and replace the meeting's
-/// extractor-owned items with them.
-///
-/// Emits `action-items-extracted { meeting_id, count }` on success so an open
-/// meeting-details page refreshes without polling. Returns the number of items
-/// stored.
-///
-/// The transcript is deliberately *not* sent: the summary is a distilled version
-/// of it, fits in one call for every provider including the small built-in
-/// models, and mentions the commitments in the exact words the user just read.
-/// Feeding the raw transcript would multiply the token cost and reintroduce the
-/// chunking problem the summary already solved.
-pub async fn extract_for_meeting(
-    sink: &dyn EventSink,
+/// Manual fallback for meetings without stored transcripts.
+pub(super) async fn extract_from_summary(
     pool: &SqlitePool,
-    meeting_id: &str,
     summary_markdown: &str,
     provider_name: &str,
     model_name: &str,
-) -> Result<usize, String> {
+) -> Result<Vec<NewActionItem>, String> {
     if summary_markdown.trim().is_empty() {
         return Err("summary is empty; nothing to extract".to_string());
     }
@@ -431,25 +429,7 @@ pub async fn extract_for_meeting(
         .await
         .map_err(|e| format!("LLM call failed: {e}"))?;
 
-    let items = parse_action_items(&response).ok_or_else(|| {
-        format!(
-            "could not parse action items from the model response (first 200 chars: {:?})",
-            response.chars().take(200).collect::<String>()
-        )
-    })?;
-
-    let count = ActionItemsRepository::replace_summary_items(pool, meeting_id, &items)
-        .await
-        .map_err(|e| format!("failed to store action items: {e}"))?;
-
-    info!("Extracted {count} action item(s) for meeting {meeting_id}");
-
-    let _ = sink.emit_event(
-        "action-items-extracted",
-        &serde_json::json!({ "meeting_id": meeting_id, "count": count }),
-    );
-
-    Ok(count)
+    parse_action_items(&response).ok_or_else(|| "invalid action item response".into())
 }
 
 #[cfg(test)]

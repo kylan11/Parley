@@ -115,7 +115,14 @@ pub fn start(sink: SharedEventSink, pool: SqlitePool, provider_name: String, mod
                 continue;
             }
 
-            let mut items = extract_window(&config, &window, &context).await;
+            let mut items = match extract_window(&config, &window, &context).await {
+                Ok(items) => items,
+                Err(error) => {
+                    tracing::warn!("Live extraction failed: {error}");
+                    watermark = latest;
+                    continue;
+                }
+            };
             context.check_items(&mut items, None);
             watermark = latest;
 
