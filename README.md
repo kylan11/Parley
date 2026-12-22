@@ -1,4 +1,4 @@
-> **Personal Linux build** · [Download the release](https://github.com/kylan11/Parley/releases/tag/v0.6.1-8) · [Install and build](docs/linux-meetings.md)
+> **Personal Linux build** · [Download the release](https://github.com/kylan11/Parley/releases/tag/v0.6.1-9) · [Install and build](docs/linux-meetings.md)
 >
 > This branch uses T3 Code for live speech. It adds Italian and English call prompts, Caldir support, tray summaries and a versioned action extraction result. The rest of this README describes upstream Parley, including its downloads and bundled speech engine.
 

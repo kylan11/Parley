@@ -19,7 +19,8 @@ use parley_core::audio::recording_service::{self, RecordingArgs, StartRequest};
 use crate::app_state::AppServices;
 use crate::core_events::CoreEvent;
 use crate::notifications;
-use crate::shell::{navigate, Route};
+use crate::shell::Route;
+use crate::window::show_main_window;
 
 actions!(
     parley_tray,
@@ -37,9 +38,7 @@ actions!(
     ]
 );
 
-/// The main window, stashed here so the tray's "Open Parley" action can
-/// bring it back to the front. Set once, right after `main.rs` opens the
-/// window.
+/// Replaced whenever the main window is reopened.
 pub struct MainWindow(pub WindowHandle<Root>);
 
 impl Global for MainWindow {}
@@ -249,19 +248,6 @@ fn build_menu(cx: &mut App) -> Vec<MenuItem> {
     items
 }
 
-/// Bring the main window back: re-opens it if it has been closed (the app
-/// keeps running without a window under `QuitMode::Explicit`), then asks the
-/// compositor to focus it. Wayland compositors commonly refuse an
-/// unsolicited raise, so the re-open is what actually gets the UI back.
-pub(crate) fn open_parley(cx: &mut App) {
-    let Some(handle) = crate::window::ensure_main_window(cx) else {
-        return;
-    };
-    if let Err(e) = handle.update(cx, |_, window, _cx| window.activate_window()) {
-        log::warn!("tray: failed to activate the main window: {}", e);
-    }
-}
-
 fn start_recording_from_tray(cx: &mut App) {
     let services = AppServices::global(cx);
     let io = services.io.clone();
@@ -305,13 +291,6 @@ fn resume_recording_from_tray(cx: &mut App) {
             log::error!("tray: failed to resume recording: {}", e);
         }
     });
-}
-
-/// Show + focus the main window, then navigate to Settings — used by both
-/// the tray's "Settings" item.
-fn open_settings(cx: &mut App) {
-    open_parley(cx);
-    navigate(Route::Settings, cx);
 }
 
 pub(crate) fn stop_recording(cx: &mut App) {
@@ -367,11 +346,11 @@ pub fn install(cx: &mut App) -> gpui_tray::Result<()> {
     });
     cx.on_action(|_: &TrayOpenParley, cx: &mut App| {
         log::info!("tray: open Parley");
-        open_parley(cx);
+        show_main_window(None, cx);
     });
     cx.on_action(|_: &TraySettings, cx: &mut App| {
         log::info!("tray: settings");
-        open_settings(cx);
+        show_main_window(Some(Route::Settings), cx);
     });
     cx.on_action(|_: &TrayCheckForUpdates, cx: &mut App| {
         log::info!("tray: check for updates");
@@ -392,6 +371,7 @@ pub fn install(cx: &mut App) -> gpui_tray::Result<()> {
         .icon(idle_icon.clone())
         .title("Parley")
         .tooltip("Parley")
+        .on_activate(TrayOpenParley)
         .menu(build_menu)
         .build(cx)?;
     cx.set_global(AppTray {

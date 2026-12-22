@@ -453,8 +453,7 @@ pub fn start_meeting_reminder_loop(cx: &mut App) {
                             .unwrap_or(ReminderResponse::Dismissed);
                         if response == ReminderResponse::OpenBrief {
                             let _ = cx.update(|cx| {
-                                crate::tray::open_parley(cx);
-                                crate::shell::navigate(crate::shell::Route::Brief(event_id), cx);
+                                crate::window::show_main_window(Some(crate::shell::Route::Brief(event_id)), cx);
                             });
                         }
                     })

@@ -29,7 +29,7 @@ use parley_core::calendar::{autolink, service as calendar_service};
 use crate::app_state::AppServices;
 use crate::core_events::CoreEvent;
 use crate::notifications::{self, CallPromptResponse};
-use crate::shell::{navigate, Route};
+use crate::shell::Route;
 
 #[derive(Default)]
 struct DetectState {
@@ -192,8 +192,7 @@ fn on_detected(cx: &mut App, app: MeetingAppEvent) {
                         }
                     }
                     CallPromptResponse::Open => {
-                        crate::tray::open_parley(cx);
-                        navigate(Route::Recording, cx);
+                        crate::window::show_main_window(Some(Route::Recording), cx);
                     }
                     CallPromptResponse::Dismissed => {}
                 });

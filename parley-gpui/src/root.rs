@@ -17,11 +17,11 @@ use parley_core::onboarding;
 
 use crate::app_state::AppServices;
 use crate::recovery;
-use crate::shell::AppShell;
+use crate::shell::{AppShell, Route};
 use crate::views::onboarding::{OnboardingEvent, OnboardingView, Step};
 
 enum State {
-    Loading,
+    Loading(Option<Route>),
     Onboarding(Entity<OnboardingView>),
     Shell(Entity<AppShell>),
 }
@@ -73,6 +73,9 @@ impl RootView {
                     }
                     _ => {
                         let shell = cx.new(|cx| AppShell::new(window, cx));
+                        if let State::Loading(Some(route)) = &this.state {
+                            shell.update(cx, |shell, cx| shell.navigate(route.clone(), cx));
+                        }
                         this.state = State::Shell(shell);
                         recovery::check_on_startup(window, cx);
                     }
@@ -83,8 +86,18 @@ impl RootView {
         .detach();
 
         Self {
-            state: State::Loading,
+            state: State::Loading(None),
             _subscription: None,
+        }
+    }
+
+    pub fn navigate(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
+        match &mut self.state {
+            State::Loading(pending) => *pending = Some(route),
+            State::Onboarding(_) => {}
+            State::Shell(shell) => {
+                shell.update(cx, |shell, cx| shell.attempt_navigate(route, window, cx));
+            }
         }
     }
 
@@ -111,7 +124,7 @@ impl RootView {
 impl Render for RootView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let content = match &self.state {
-            State::Loading => div()
+            State::Loading(_) => div()
                 .size_full()
                 .items_center()
                 .justify_center()

@@ -233,7 +233,7 @@ impl AppShell {
     /// [`crate::views::meeting::MeetingView::has_unsaved_summary_edits`].
     /// The free `navigate(route, cx)` function stays ungated for callers
     /// without a `Window` (core-event handlers, post-delete redirects, …).
-    fn attempt_navigate(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn attempt_navigate(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
         if route == self.route {
             return;
         }

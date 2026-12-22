@@ -4,11 +4,11 @@ The [personal branch](https://github.com/kylan11/Parley/tree/personal) builds on
 
 ## Install from a release
 
-Use the [Linux archive](https://github.com/kylan11/Parley/releases/tag/v0.6.1-8) on x86-64. The desktop needs PipeWire, a working tray, notification actions, Vulkan, FUSE 3 and the usual X11 libraries. The helper uses system Python and FFmpeg. On a machine with managed packages, upgrade the recorder and helper together through the package manager. For a manual install, run these commands in an empty directory.
+Use the [Linux archive](https://github.com/kylan11/Parley/releases/tag/v0.6.1-9) on x86-64. The desktop needs PipeWire, a working tray, notification actions, Vulkan, FUSE 3 and the usual X11 libraries. The helper uses system Python and FFmpeg. On a machine with managed packages, upgrade the recorder and helper together through the package manager. For a manual install, run these commands in an empty directory.
 
 ```sh
 set -eu
-tag=v0.6.1-8
+tag=v0.6.1-9
 base=https://github.com/kylan11/Parley/releases/download/$tag
 file=parley-meetings-${tag#v}-x86_64.tar.gz
 curl -fLO "$base/$file"
@@ -64,7 +64,7 @@ For distribution, collect notices for the bundled dependencies in `THIRD-PARTY-N
 ```sh
 set -eu
 version=$(./scripts/version.sh)
-file="parley-meetings-$version-8-x86_64.tar.gz"
+file="parley-meetings-$version-9-x86_64.tar.gz"
 tar --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" \
   -czf "$file" "Parley-$version-x86_64.AppImage" LICENSE.md THIRD-PARTY-NOTICES.txt \
   -C scripts t3-transcribe -C ../parley-gpui/packaging/linux parley.desktop icon.png

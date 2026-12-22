@@ -15,6 +15,7 @@ use gpui_kit::component::{Root, TitleBar};
 use gpui_kit::*;
 
 use crate::root::RootView;
+use crate::shell::Route;
 
 /// Open the main window, register its handlers, and store the handle in the
 /// `MainWindow` global. Returns the new handle.
@@ -86,23 +87,25 @@ pub fn close_to_tray_or_quit(cx: &mut App) -> bool {
     }
 }
 
-/// The live main window, re-opening it if it has gone away. `None` only if
-/// opening a window failed outright.
-pub fn ensure_main_window(cx: &mut App) -> Option<WindowHandle<Root>> {
-    if let Some(handle) = cx.try_global::<crate::tray::MainWindow>().map(|main| main.0) {
-        // `is_window_active` is just a cheap liveness probe here: it errors
-        // when the handle's window is no longer in the app's window map.
-        if handle.update(cx, |_, _, _| ()).is_ok() {
-            return Some(handle);
+pub fn show_main_window(route: Option<Route>, cx: &mut App) {
+    // GPUI borrows the active window while dispatching a tray action.
+    cx.defer(move |cx| {
+        let live = cx.try_global::<crate::tray::MainWindow>()
+            .is_some_and(|main| cx.windows().contains(&main.0.into()));
+        if !live {
+            if let Err(e) = open_main_window(cx) {
+                log::error!("Failed to open the main window: {e}");
+                return;
+            }
         }
-        log::info!("Main window was closed; re-opening it");
-    }
-
-    match open_main_window(cx) {
-        Ok(handle) => Some(handle),
-        Err(e) => {
-            log::error!("Failed to open the main window: {}", e);
-            None
-        }
-    }
+        crate::ui::with_main_window(cx, |window, cx| {
+            window.activate_window();
+            if let Some(route) = route {
+                let view = Root::read(window, cx).view().clone();
+                if let Ok(view) = view.downcast::<RootView>() {
+                    view.update(cx, |view, cx| view.navigate(route, window, cx));
+                }
+            }
+        });
+    });
 }
