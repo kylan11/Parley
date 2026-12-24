@@ -23,7 +23,7 @@ Parley uses two kinds of model:
 The `q5` variants are compressed versions that are much smaller and nearly as accurate. The default, **large-v3-turbo-q5_0**, is the best balance for most people. Smaller models are faster on slow CPUs; the larger `large-v3` models are the most accurate.
 
 > [!TIP]
-> Download **large-v3-q5_0** as well as your live model. After each recording, Parley then automatically re-transcribes the meeting with it in the background for a more accurate final transcript. It never downloads a model for this on its own.
+> After each recording, Parley automatically re-transcribes the meeting in longer pieces in the background for a more accurate final transcript.
 
 Every model understands many languages. To fix the language instead of detecting it, set **Settings → Summary → Language & summaries → Transcription language** to a language code such as `en`, `fr` or `de`. Leave it blank to detect the language automatically.
 

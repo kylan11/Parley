@@ -32,6 +32,8 @@ pub struct RecordingSaver {
     /// stored globally, so it's available for the whole session — used to
     /// key live transcript upserts and to finalise the row at stop.
     meeting_id: Option<String>,
+    language: Option<String>,
+    temporary_audio: bool,
     metadata: Option<MeetingMetadata>,
     transcript_segments: Arc<Mutex<Vec<TranscriptSegment>>>,
     chunk_receiver: Option<mpsc::UnboundedReceiver<AudioChunk>>,
@@ -60,6 +62,8 @@ impl RecordingSaver {
             meeting_folder: None,
             meeting_name: None,
             meeting_id: None,
+            language: None,
+            temporary_audio: false,
             metadata: None,
             transcript_segments: Arc::new(Mutex::new(Vec::new())),
             chunk_receiver: None,
@@ -80,6 +84,13 @@ impl RecordingSaver {
     /// `recording_commands::start_recording*`.
     pub fn set_meeting_id(&mut self, id: Option<String>) {
         self.meeting_id = id;
+    }
+
+    /// What the post-meeting pass needs to know. Set before recording starts,
+    /// so even an interrupted call's audio carries its expiry marker.
+    pub fn set_final_pass_info(&mut self, language: String, temporary_audio: bool) {
+        self.language = Some(language);
+        self.temporary_audio = temporary_audio;
     }
 
     /// Get the `meetings` row id for this recording session, if set.
@@ -322,6 +333,8 @@ impl RecordingSaver {
             status: Some("recording".to_string()),
             origin: Some("recording".to_string()),
             auto_refined_at: None,
+            language: self.language.clone(),
+            temporary_audio: self.temporary_audio.then_some(true),
         };
 
         // Write initial metadata.json
@@ -995,6 +1008,8 @@ mod tests {
             status: Some("recording".to_string()),
             origin: None,
             auto_refined_at: None,
+            language: None,
+            temporary_audio: None,
         });
         *saver.is_saving.lock().unwrap() = true;
 

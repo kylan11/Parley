@@ -4,11 +4,11 @@ The [personal branch](https://github.com/kylan11/Parley/tree/personal) builds on
 
 ## Install from a release
 
-Use the [Linux archive](https://github.com/kylan11/Parley/releases/tag/v0.6.1-9) on x86-64. The desktop needs PipeWire, a working tray, notification actions, Vulkan, FUSE 3 and the usual X11 libraries. The helper uses system Python and FFmpeg. On a machine with managed packages, upgrade the recorder and helper together through the package manager. For a manual install, run these commands in an empty directory.
+Use the [Linux archive](https://github.com/kylan11/Parley/releases/tag/v0.6.1-10) on x86-64. The desktop needs PipeWire, a working tray, notification actions, Vulkan, FUSE 3 and the usual X11 libraries. The helper uses system Python and FFmpeg. On a machine with managed packages, upgrade the recorder and helper together through the package manager. For a manual install, run these commands in an empty directory.
 
 ```sh
 set -eu
-tag=v0.6.1-9
+tag=v0.6.1-10
 base=https://github.com/kylan11/Parley/releases/download/$tag
 file=parley-meetings-${tag#v}-x86_64.tar.gz
 curl -fLO "$base/$file"
@@ -24,6 +24,12 @@ Open T3 Code, select a local voice model that supports Italian and English and t
 The [speech helper](../scripts/t3-transcribe) asks the local T3 CLI for a ten-minute session with `orchestration:operate` access. This scope grants more than transcription. The helper caches the credential in your private runtime directory and sends audio to the local T3 process. Summary providers can receive transcript text. Check the provider settings before enabling automatic summaries.
 
 Run `parley-meetings` and choose a microphone and system output. To use local calendars, install Caldir at `~/.local/bin/caldir`, keep its store synchronized and subscribe to the intended calendars with `caldir://<slug>`. Camera or microphone access alone does not identify a browser tab.
+
+## Live and final transcripts
+
+The live transcript cuts speech at every short pause, which costs accuracy. When a call ends, Parley transcribes the recording again with the same T3 model, in pieces of up to 25 seconds and with the microphone and system audio kept apart. The result replaces the live transcript before the automatic summary runs. T3 Code takes one request at a time, so dictation can be briefly busy during this pass.
+
+With **Keep call audio** off, the recording exists only for this pass. Parley deletes it once the final transcript is saved. If the pass fails, the live transcript stays and so does the audio. Retry with **Retranscribe audio** within 7 days, after which Parley deletes the audio anyway. The marker is `temporary_audio` in the meeting's `metadata.json`. Imports and recordings made with the setting on are never deleted.
 
 ## Read the extraction result
 
@@ -64,7 +70,7 @@ For distribution, collect notices for the bundled dependencies in `THIRD-PARTY-N
 ```sh
 set -eu
 version=$(./scripts/version.sh)
-file="parley-meetings-$version-9-x86_64.tar.gz"
+file="parley-meetings-$version-10-x86_64.tar.gz"
 tar --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" \
   -czf "$file" "Parley-$version-x86_64.AppImage" LICENSE.md THIRD-PARTY-NOTICES.txt \
   -C scripts t3-transcribe -C ../parley-gpui/packaging/linux parley.desktop icon.png

@@ -633,7 +633,7 @@ async fn run_import(
             diarizer.clone(),
             offline_turns.as_deref(),
             // An imported file's channels aren't Parley's mic/system split.
-            None,
+            false,
             // The user's speaker count caps refinement when the offline
             // pass didn't run (it already honours the count when it did).
             usize::try_from(num_speakers).ok().filter(|&n| n > 0),

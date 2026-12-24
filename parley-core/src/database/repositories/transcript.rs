@@ -186,6 +186,16 @@ impl TranscriptsRepository {
         Ok(affected)
     }
 
+    /// How many words the meeting's saved transcript holds.
+    pub async fn word_count(pool: &SqlitePool, meeting_id: &str) -> Result<usize, SqlxError> {
+        let texts: Vec<String> =
+            sqlx::query_scalar("SELECT transcript FROM transcripts WHERE meeting_id = ?")
+                .bind(meeting_id)
+                .fetch_all(pool)
+                .await?;
+        Ok(texts.iter().map(|t| t.split_whitespace().count()).sum())
+    }
+
     /// Replace every transcript row for `meeting_id` with `segments`, in one
     /// transaction — a full re-save (retranscription / auto-refine), not the
     /// incremental `upsert_transcript_segments` the live-recording path uses.

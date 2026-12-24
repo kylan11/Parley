@@ -410,6 +410,14 @@ pub fn install(cx: &mut App) -> gpui_tray::Result<()> {
             "meeting-refined" => {
                 notifications::maybe_notify(cx, notifications::Kind::TranscriptionComplete)
             }
+            "meeting-refine-failed" => notifications::maybe_notify(
+                cx,
+                notifications::Kind::SystemError(
+                    "The final transcript failed, so the live one was kept. \
+                     You can retranscribe the meeting within 7 days."
+                        .to_string(),
+                ),
+            ),
             "recording-error" => {
                 if let Some(message) = event.decode::<String>() {
                     notifications::maybe_notify(cx, notifications::Kind::SystemError(message));

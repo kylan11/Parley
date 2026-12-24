@@ -40,7 +40,7 @@ Meetings recorded with older versions of Parley can have far too many speakers: 
 
 Parley runs speaker detection again from the saved audio, keeping the transcript text as it is. Any line you've named, or that belongs to a saved voice, keeps its name; only the *Speaker N* lines are regrouped. It takes under a minute per meeting, and Parley tells you how many speakers there were before and after.
 
-This needs the meeting's audio, so it isn't available for meetings recorded with **Auto-save recordings** off.
+This needs the meeting's audio, so it isn't available for meetings recorded with **Keep call audio** off.
 
 ## How recognition works
 

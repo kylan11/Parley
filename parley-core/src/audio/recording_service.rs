@@ -365,7 +365,7 @@ fn replay_buffered_segments(
 /// folder exist:
 /// 1. speaker refinement over the meeting's stored embeddings, then
 /// 2. the auto-refine re-transcription pass (skips itself when no
-///    higher-accuracy model is downloaded).
+///    audio was recorded).
 ///
 /// Never fails the caller: a refinement error is logged and leaves the
 /// labels as recorded, and never blocks the transcription pass — they're
@@ -512,7 +512,9 @@ pub async fn start(
             RecordingPreferences::default()
         }
     };
-    let auto_save = preferences.auto_save;
+    // The final transcription pass needs the audio even when the user keeps none.
+    let record_audio = preferences.auto_save || preferences.auto_refine;
+    let temporary_audio = record_audio && !preferences.auto_save;
     let streaming_partials = preferences.streaming_partials;
 
     let (microphone_device, system_device) = if use_default_device_resolution {
@@ -578,6 +580,13 @@ pub async fn start(
     });
     manager.set_meeting_name(Some(effective_meeting_name.clone()));
 
+    // Keep the language with this recording until every pass has finished.
+    let language = req.language.map(str::to_owned)
+        .or_else(crate::utils::get_language_preference_internal)
+        .unwrap_or_else(|| crate::languages::MEETING_DEFAULT.to_owned());
+    info!("Meeting transcription language: {language}");
+    manager.set_final_pass_info(language.clone(), temporary_audio);
+
     // Mint the meeting_id up front (issue #57 slice 2): kept for the whole
     // session so live transcript upserts, `recording-started`/
     // `recording-stopped`, and the `meetings` row itself all agree on one
@@ -607,7 +616,7 @@ pub async fn start(
         .start_recording(
             microphone_device,
             system_device,
-            auto_save,
+            record_audio,
             streaming_partials,
         )
         .await
@@ -707,11 +716,6 @@ pub async fn start(
         Err(e) => warn!("Speaker diarizer init failed: {}", e),
     }
 
-    // Keep the language with this recording until both workers have drained.
-    let language = req.language.map(str::to_owned)
-        .or_else(crate::utils::get_language_preference_internal)
-        .unwrap_or_else(|| crate::languages::MEETING_DEFAULT.to_owned());
-    info!("Meeting transcription language: {language}");
     let task_handle = transcription::start_transcription_task(
         ctx.sink.clone(),
         ctx.pool.clone(),
@@ -1166,7 +1170,9 @@ pub async fn stop(ctx: RecordingContext, _args: RecordingArgs) -> Result<(), Str
                     &pool,
                     mid,
                     final_duration_seconds,
-                    final_audio_path.as_deref(),
+                    final_audio_path.as_deref().filter(|_| {
+                        !meeting_folder.as_deref().is_some_and(super::audio_retention::is_temporary)
+                    }),
                 )
                 .await
                 .map(|_| ())

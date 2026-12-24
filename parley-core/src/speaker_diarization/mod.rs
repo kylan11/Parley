@@ -459,6 +459,24 @@ impl Diarizer {
         turns_from_embeddings(&bounds, &embeddings, TURN_SPLIT_SIMILARITY)
     }
 
+    /// Whether two stretches of speech clearly come from different people.
+    /// `false` when either is too short to tell.
+    pub fn different_voices(&self, a: &[f32], b: &[f32]) -> bool {
+        const MIN_SAMPLES: usize = 3 * 16_000;
+        if a.len().min(b.len()) < MIN_SAMPLES {
+            return false;
+        }
+        let embed = |samples: &[f32]| {
+            let mut e = self.embedder.embed(samples).ok()?;
+            embedding_math::l2_normalize(&mut e);
+            Some(e)
+        };
+        match (embed(a), embed(b)) {
+            (Some(a), Some(b)) => embedding_math::dot(&a, &b) < TURN_SPLIT_SIMILARITY,
+            _ => false,
+        }
+    }
+
     /// Snapshot of all embeddings produced this session.
     pub fn export_history(&self) -> Vec<EmbeddingRecord> {
         self.history.lock().map(|h| h.clone()).unwrap_or_default()

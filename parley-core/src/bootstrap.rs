@@ -113,6 +113,8 @@ pub fn spawn_background_init(
         });
     }
 
+    tokio::spawn(crate::audio::audio_retention::run_sweeper());
+
     // Live transcription language from Settings (`ui_config.primaryLanguage`).
     if let Some(pool) = pool.clone() {
         tokio::spawn(async move { crate::utils::load_language_preference(&pool).await });

@@ -7,9 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use uuid::Uuid;
 
+use crate::audio::recording_state::DeviceType;
+use crate::audio::transcription::echo_dedup::{EchoDecision, EchoDedup};
 use crate::speaker_diarization::offline::SpeakerTurn;
 use crate::speaker_diarization::{Diarizer, RefineOptions, SegmentSource};
-use crate::whisper_engine::WhisperEngine;
+use crate::whisper_engine::{WhisperEngine, LIVE_ENGINE_LEASE};
 
 /// Unload the Whisper model after a batch job (import or retranscription).
 ///
@@ -81,9 +83,9 @@ pub(crate) struct BatchTranscript {
 
 /// The two capture channels of a Parley recording — microphone (left) and
 /// system audio (right) — each as 16 kHz mono, aligned sample-for-sample
-/// with the mixdown the batch transcribes.
+/// with the mixdown.
 ///
-/// Batch diarization uses them per segment (#102): the channel carrying most
+/// Re-diarization uses them per segment (#102): the channel carrying most
 /// of the segment's energy says whose side of the call it came from
 /// ([`SegmentSource`]), and that channel alone is embedded, because a CAM++
 /// embedding of the mixdown blends the user's voice with whatever the far
@@ -506,6 +508,14 @@ pub struct MeetingMetadata {
     /// doesn't also match a user-initiated manual retranscription.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_refined_at: Option<String>,
+    /// Language the call was recorded in, so a later pass transcribes it the
+    /// same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// The audio exists only for the final transcript (see
+    /// [`super::audio_retention`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporary_audio: Option<bool>,
 }
 
 /// Write (or merge into) metadata.json, atomically.
@@ -630,16 +640,18 @@ pub(crate) fn log_vad_diagnostics(speech_segments: &[crate::audio::vad::SpeechSe
 ///
 /// Without `offline_turns`, the diarizer's whole history is re-clustered
 /// once every segment is in (see `speaker_diarization::refinement`), with
-/// `max_speakers` (e.g. the calendar head count) as a soft cap. `channels`
-/// supplies a Parley recording's split mic/system audio so each segment is
-/// tagged with its source and embedded from its own channel.
+/// `max_speakers` (e.g. the calendar head count) as a soft cap.
+///
+/// `split_channels` means each segment was cut from one side of a Parley
+/// recording, so its `source` is real and the mic can carry an echo of the
+/// system audio.
 pub(crate) async fn run_batch_transcription(
     speech_segments: &[crate::audio::vad::SpeechSegment],
     language: Option<String>,
     whisper_engine: Arc<WhisperEngine>,
     diarizer: Option<Arc<Diarizer>>,
     offline_turns: Option<&[SpeakerTurn]>,
-    channels: Option<&ChannelAudio>,
+    split_channels: bool,
     max_speakers: Option<usize>,
     glossary: &crate::glossary::PreparedGlossary,
     cancel_flag: &'static AtomicBool,
@@ -698,6 +710,7 @@ pub(crate) async fn run_batch_transcription(
     };
 
     let mut all_transcripts: Vec<BatchTranscript> = Vec::new();
+    let mut echo_dedup = EchoDedup::new();
     for (i, segment) in processable_segments.iter().enumerate() {
         if cancel_flag.load(Ordering::SeqCst) {
             return Err(anyhow!("Cancelled"));
@@ -716,6 +729,10 @@ pub(crate) async fn run_batch_transcription(
             continue;
         }
 
+        // T3 Code takes one request at a time. Leave room for a call in progress.
+        if LIVE_ENGINE_LEASE.is_live_leased() {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
         let text = whisper_engine.transcribe(&segment.samples, language.clone(), false).await?;
         if crate::audio::transcription::worker::is_likely_hallucination(&text, 1.0) {
             continue;
@@ -724,22 +741,32 @@ pub(crate) async fn run_batch_transcription(
 
         let trimmed = text.trim();
         if !trimmed.is_empty() {
+            if split_channels {
+                let (start, end) = (
+                    segment.start_timestamp_ms / 1000.0,
+                    segment.end_timestamp_ms / 1000.0,
+                );
+                if echo_dedup.check(segment.source, trimmed, start, end)
+                    == EchoDecision::DropAsMicEcho
+                {
+                    continue;
+                }
+                echo_dedup.record(segment.source, trimmed, start, end);
+            }
             // The transcript's position in the output is its sequence id —
             // computed BEFORE the push so the diarizer history records the
             // same id the saved row will carry.
             let sequence_id = all_transcripts.len() as u64;
             let forced_cluster = offline_hints.get(&(i as u64)).copied();
-            let (source, channel_samples) = match channels {
-                Some(c) => c.for_segment(segment.start_timestamp_ms, segment.end_timestamp_ms),
-                None => (SegmentSource::Unknown, None),
+            let source = match segment.source {
+                _ if !split_channels => SegmentSource::Unknown,
+                DeviceType::Microphone => SegmentSource::Microphone,
+                DeviceType::System => SegmentSource::System,
             };
-            let diarize_samples = channel_samples
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&segment.samples);
             let (speaker, voice_profile_id) = match diarizer.as_ref() {
                 Some(d) => match d.process_with_hint(
                     sequence_id,
-                    diarize_samples,
+                    &segment.samples,
                     None,
                     forced_cluster,
                     source,

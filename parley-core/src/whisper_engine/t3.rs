@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-const PROVIDER: &str = "T3 Code";
+pub const PROVIDER: &str = "T3 Code";
 
 pub struct T3Speech {
     ready: AtomicBool,
@@ -74,8 +74,10 @@ impl T3Speech {
         self.is_model_loaded().await.then(|| PROVIDER.into())
     }
 
+    /// T3 Code owns the model. Clearing `ready` here would make a call that
+    /// starts as another one finishes skip speech.
     pub async fn unload_model(&self) -> bool {
-        self.ready.swap(false, Ordering::AcqRel)
+        true
     }
 
     pub async fn transcribe(

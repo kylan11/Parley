@@ -22,6 +22,7 @@ pub mod meeting_detect;
 pub mod hardware_detector;
 pub mod incremental_saver;
 pub mod pipeline;
+pub mod audio_retention;
 pub mod recording_manager;
 pub mod recording_phase;
 pub mod recording_preferences;
@@ -29,6 +30,7 @@ pub mod recording_saver;
 pub mod recording_service;
 pub mod recording_state;
 pub mod simple_level_monitor;
+mod speech_pieces;
 pub mod stream;
 
 // Batched SQLite writer for live-recording transcript segments (issue #57

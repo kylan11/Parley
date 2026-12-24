@@ -22,7 +22,7 @@
 
 - Set the **Transcription language** under Settings → Summary instead of relying on detection.
 - Add names and jargon to your [custom vocabulary](models.md#custom-vocabulary).
-- [Re-transcribe](import.md#re-transcribing-a-meeting) with a larger model, or download `large-v3-q5_0` so meetings are refined automatically after recording.
+- Wait for the final transcript, which replaces the live one shortly after the recording, or [re-transcribe](import.md#re-transcribing-a-meeting) with a larger model.
 
 ## Summaries fail or are poor
 

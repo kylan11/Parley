@@ -44,7 +44,7 @@ Turn on **Settings → Recording → Live action items** to have Parley pick out
 Parley opens the new meeting straight away, and finishes up in the background:
 
 1. It works out **who spoke when** (see [Speakers](speakers.md)).
-2. If you have downloaded a larger Whisper model (large-v3), it **re-transcribes** the meeting with it for better accuracy. While this runs, the Record page says *Refining the last meeting…*.
+2. It **re-transcribes** the recording in longer pieces for better accuracy and replaces the live transcript. While this runs, the Record page says *Refining the last meeting…*.
 3. If **Settings → Summary → Auto-summarize after recording** is on, it writes the **summary**, and with **Auto-generate chapters after recording** on, the **chapters**. Otherwise you generate them yourself from the meeting page.
 
 ## Automatic call detection
@@ -80,4 +80,4 @@ Audio is saved in 30-second pieces while you record. If Parley crashes or your c
 
 Each meeting gets its own folder in `~/Documents/parley-recordings/`, containing `audio.mp4` (AAC audio, microphone and system audio on separate channels) plus the transcript as JSON. **Settings → Recording → Open folder** opens it.
 
-If you turn off **Auto-save recordings**, Parley keeps the transcript but not the audio, so you won't be able to re-transcribe those meetings later.
+If you turn off **Keep call audio**, Parley deletes the audio as soon as the final transcript is saved, so you won't be able to re-transcribe those meetings later. If the final transcript fails, the audio stays for 7 days so you can retry.

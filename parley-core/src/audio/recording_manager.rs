@@ -422,6 +422,12 @@ impl RecordingManager {
         self.recording_saver.set_meeting_name(name);
     }
 
+    /// See [`RecordingSaver::set_final_pass_info`].
+    pub fn set_final_pass_info(&mut self, language: String, temporary_audio: bool) {
+        self.recording_saver
+            .set_final_pass_info(language, temporary_audio);
+    }
+
     /// Set the `meetings` row id for this recording session (issue #57
     /// slice 2).
     pub fn set_meeting_id(&mut self, id: Option<String>) {

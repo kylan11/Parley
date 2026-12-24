@@ -19,6 +19,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+/// Mean-square energy below which system audio is bleed, not a participant.
+/// Threshold picked empirically: observed mic speech ~0.005, mic-bleed
+/// system ~0.0001; 0.0005 sits comfortably between.
+pub(crate) const SYSTEM_AUDIO_SILENCE_THRESHOLD: f32 = 0.0005;
+
 /// Granular error types for transcription operations.
 #[derive(Debug, Clone)]
 pub enum TranscriptionError {
@@ -604,10 +609,6 @@ async fn transcribe_chunk_with_provider(
     // call it speech; Whisper hallucinates words from the near-silence.
     // Real system audio (a remote participant on a call) lands ~10-100x
     // higher in energy than this floor.
-    //
-    // Threshold picked empirically: observed mic speech ~0.005, mic-bleed
-    // system ~0.0001; 0.0005 sits comfortably between.
-    const SYSTEM_AUDIO_SILENCE_THRESHOLD: f32 = 0.0005;
     if chunk.device_type == DeviceType::System && energy < SYSTEM_AUDIO_SILENCE_THRESHOLD {
         info!(
             "Dropping near-silent system audio chunk {} (energy {:.6} < threshold {:.6})",

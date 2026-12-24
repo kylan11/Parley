@@ -100,7 +100,7 @@ pub fn page(view: &Entity<SettingsView>, cx: &mut Context<SettingsView>) -> Sett
         )
         .group(SettingGroup::new().title("General").items(vec![
             SettingItem::new(
-                "Auto-save recordings",
+                "Keep call audio",
                 SettingField::switch(
                     |cx: &App| SettingsCache::global(cx).recording.auto_save,
                     {
@@ -112,7 +112,8 @@ pub fn page(view: &Entity<SettingsView>, cx: &mut Context<SettingsView>) -> Sett
                 )
                 .default_value(true),
             )
-            .description("Automatically save the audio recording alongside its transcript."),
+            .description("When off, audio is deleted once the final transcript is saved, or after 7 days if that fails.")
+            .keywords(["auto-save", "recordings"]),
             SettingItem::new(
                 "Live action items",
                 SettingField::switch(

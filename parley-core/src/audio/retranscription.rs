@@ -1,9 +1,13 @@
 // Retranscription module - allows re-processing stored audio with different settings
 
+use super::audio_retention;
 use super::common::{create_transcript_segments, write_transcripts_json};
 use super::constants::AUDIO_EXTENSIONS;
 use crate::audio::decoder::{decode_audio_file_with_progress, ProgressCallback};
-use crate::audio::vad::get_speech_chunks_with_progress;
+use super::recording_state::DeviceType;
+use super::speech_pieces::join_neighbours;
+use super::transcription::worker::SYSTEM_AUDIO_SILENCE_THRESHOLD;
+use crate::audio::vad::{get_speech_chunks_with_progress, SpeechSegment};
 use crate::config::DEFAULT_WHISPER_MODEL;
 use crate::database::repositories::setting::SettingsRepository;
 use crate::database::repositories::transcript::TranscriptsRepository;
@@ -209,6 +213,9 @@ async fn run_retranscription(
     let folder_path = PathBuf::from(&meeting_folder_path);
     let audio_path = find_audio_file(&folder_path)?;
 
+    let temporary_audio = audio_retention::is_temporary(&folder_path);
+    let language = language.or_else(|| audio_retention::recorded_language(&folder_path));
+
     // `provider` is accepted for backward-compat but only Whisper is supported now.
     let _ = provider;
     info!(
@@ -256,39 +263,39 @@ async fn run_retranscription(
         return Err(anyhow!("Retranscription cancelled"));
     }
 
-    // Convert to 16kHz mono format (CPU-intensive, run in blocking task).
-    // Same cancellation-only callback convention as the decode step above.
+    // Convert to 16kHz (CPU-intensive, run in blocking task). Same
+    // cancellation-only callback convention as the decode step above.
     // A Parley recording keeps the mic and system audio on separate
-    // channels; keep both (as well as the mixdown Whisper hears) so batch
-    // diarization can tell the user's side of the call from the far end's.
+    // channels. Each is transcribed on its own, so people talking over each
+    // other stay legible; any other file is mixed down.
     let split_channels = super::common::has_split_capture_channels(&folder_path);
-    let (audio_samples, channel_audio) = tokio::task::spawn_blocking(move || {
+    let tracks = tokio::task::spawn_blocking(move || {
         let cancel_check = || -> ProgressCallback {
             Box::new(|_progress, _msg| !RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst))
         };
+        if split_channels {
+            if let Some((mic, system)) =
+                decoded.split_channels_to_whisper_format(Some(cancel_check()))?
+            {
+                return Ok(vec![
+                    (DeviceType::System, system),
+                    (DeviceType::Microphone, mic),
+                ]);
+            }
+        }
         let mono = decoded.to_whisper_format_with_progress(Some(cancel_check()))?;
-        let channels = if split_channels {
-            decoded
-                .split_channels_to_whisper_format(Some(cancel_check()))?
-                .map(|(mic, system)| super::common::ChannelAudio { mic, system })
-        } else {
-            None
-        };
-        anyhow::Ok((mono, channels))
+        anyhow::Ok(vec![(DeviceType::Microphone, mono)])
     })
     .await
     .map_err(|e| anyhow!("Resample task panicked: {}", e))??;
+    let split_channels = tracks.len() > 1;
     info!(
         "Speaker channels: {}",
-        if channel_audio.is_some() {
+        if split_channels {
             "split mic/system"
         } else {
             "mixdown only"
         }
-    );
-    info!(
-        "Converted to 16kHz mono format: {} samples",
-        audio_samples.len()
     );
 
     emit_progress(sink, &meeting_id, "vad", 20, "Detecting speech segments...");
@@ -304,40 +311,44 @@ async fn run_retranscription(
     let sink_for_vad = sink.clone();
     let meeting_id_for_vad = meeting_id.clone();
 
-    let speech_segments = tokio::task::spawn_blocking(move || {
-        get_speech_chunks_with_progress(
-            &audio_samples,
-            VAD_REDEMPTION_TIME_MS,
-            |vad_progress, segments_found| {
-                // Map VAD progress (0-100) to overall progress (20-25)
-                let overall_progress = 20 + (vad_progress as f32 * 0.05) as u32;
-                emit_progress(
-                    &sink_for_vad,
-                    &meeting_id_for_vad,
-                    "vad",
-                    overall_progress,
-                    &format!(
-                        "Detecting speech segments... {}% ({} found)",
-                        vad_progress, segments_found
-                    ),
-                );
+    let tracks = tokio::task::spawn_blocking(move || {
+        tracks
+            .into_iter()
+            .map(|(source, track)| {
+                let segments = get_speech_chunks_with_progress(
+                    &track,
+                    VAD_REDEMPTION_TIME_MS,
+                    |vad_progress, segments_found| {
+                        // Map VAD progress (0-100) to overall progress (20-25)
+                        let overall_progress = 20 + (vad_progress as f32 * 0.05) as u32;
+                        emit_progress(
+                            &sink_for_vad,
+                            &meeting_id_for_vad,
+                            "vad",
+                            overall_progress,
+                            &format!(
+                                "Detecting speech segments... {}% ({} found)",
+                                vad_progress, segments_found
+                            ),
+                        );
 
-                // Return false to cancel if cancellation requested
-                !RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst)
-            },
-        )
+                        // Return false to cancel if cancellation requested
+                        !RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst)
+                    },
+                )?;
+                Ok((track, tag_source(segments, source)))
+            })
+            .collect::<Result<Vec<_>>>()
     })
     .await
     .map_err(|e| anyhow!("VAD task panicked: {}", e))?
     .map_err(|e| anyhow!("VAD processing failed: {}", e))?;
 
-    let total_segments = speech_segments.len();
+    let total_segments: usize = tracks.iter().map(|(_, segments)| segments.len()).sum();
     info!(
         "VAD detected {} speech segments (redemption_time={}ms)",
         total_segments, VAD_REDEMPTION_TIME_MS
     );
-
-    super::common::log_vad_diagnostics(&speech_segments);
 
     if total_segments == 0 {
         warn!("No speech detected in audio");
@@ -356,9 +367,7 @@ async fn run_retranscription(
     let whisper_engine = Some(get_or_init_whisper(pool.as_ref(), model.as_deref()).await?);
 
     // Build a fresh diarizer for this batch (None if speaker model isn't
-    // downloaded). The mixed-audio source means we can't recover mic vs
-    // system identity — the diarizer just clusters voices it hears, and
-    // matches against stored profiles when available.
+    // downloaded).
     let diarizer = match crate::speaker_diarization::service::build_diarizer(pool.as_ref()).await {
         Ok(d) => d,
         Err(e) => {
@@ -377,6 +386,19 @@ async fn run_retranscription(
     } else {
         info!("Speaker diarization unavailable — transcripts will have no speaker labels");
     }
+
+    // Embeds the segments either side of a pause, so keep it off the runtime.
+    let diarizer_for_joining = diarizer.clone();
+    let speech_segments = tokio::task::spawn_blocking(move || {
+        join_tracks(&tracks, |a, b| {
+            diarizer_for_joining
+                .as_ref()
+                .is_some_and(|d| d.different_voices(a, b))
+        })
+    })
+    .await
+    .map_err(|e| anyhow!("Segment joining panicked: {}", e))?;
+    super::common::log_vad_diagnostics(&speech_segments);
 
     // Split-at-silence -> per-segment transcribe -> diarize is shared with
     // audio import (see `common::run_batch_transcription`); only the
@@ -406,7 +428,7 @@ async fn run_retranscription(
         // run its own offline diarization pass (that's import-specific —
         // see `import.rs`), so there's no hint to feed the diarizer here.
         None,
-        channel_audio.as_ref(),
+        split_channels,
         max_speakers,
         &glossary,
         &RETRANSCRIPTION_CANCELLED,
@@ -457,6 +479,18 @@ async fn run_retranscription(
 
     // Save to database
     let pool = pool.ok_or_else(|| anyhow!("App state not available"))?;
+
+    // This run deletes the audio, so a recording that lost part of the call
+    // must not replace a fuller live transcript.
+    if temporary_audio {
+        let saved = TranscriptsRepository::word_count(&pool, &meeting_id).await?;
+        let new: usize = segments.iter().map(|s| s.text.split_whitespace().count()).sum();
+        if new * 2 < saved {
+            return Err(anyhow!(
+                "The new transcript has {new} words and the saved one {saved}; the saved one was kept"
+            ));
+        }
+    }
 
     // Full delete+insert replace, in one transaction, to prevent data loss.
     TranscriptsRepository::replace_transcripts_for_meeting(&pool, &meeting_id, &segments)
@@ -523,6 +557,8 @@ async fn run_retranscription(
         warn!("Failed to update metadata.json: {}", e);
     }
 
+    audio_retention::discard_temporary_audio(&folder_path);
+
     emit_progress(
         sink,
         &meeting_id,
@@ -561,6 +597,42 @@ async fn run_retranscription(
         duration_seconds,
         language,
     })
+}
+
+/// Tag `segments` with the channel they came from, leaving out system audio
+/// too quiet to be a participant (the live worker drops the same).
+fn tag_source(segments: Vec<SpeechSegment>, source: DeviceType) -> Vec<SpeechSegment> {
+    segments
+        .into_iter()
+        .filter(|s| {
+            let energy = s.samples.iter().map(|x| x * x).sum::<f32>() / s.samples.len().max(1) as f32;
+            source == DeviceType::Microphone || energy >= SYSTEM_AUDIO_SILENCE_THRESHOLD
+        })
+        .map(|s| SpeechSegment { source, ..s })
+        .collect()
+}
+
+/// Join each track's segments into pieces and merge the tracks in time order.
+fn join_tracks(
+    tracks: &[(Vec<f32>, Vec<SpeechSegment>)],
+    different_voices: impl Fn(&[f32], &[f32]) -> bool,
+) -> Vec<SpeechSegment> {
+    let mut pieces = Vec::new();
+    for (i, (track, segments)) in tracks.iter().enumerate() {
+        let other_side = tracks
+            .get(tracks.len() - 1 - i)
+            .filter(|_| tracks.len() > 1)
+            .map_or(&[][..], |(_, other)| other);
+        pieces.extend(join_neighbours(
+            segments.clone(),
+            track,
+            other_side,
+            &different_voices,
+        ));
+    }
+    // Stable, so on a tie the system copy precedes its echo on the mic.
+    pieces.sort_by(|a, b| a.start_timestamp_ms.total_cmp(&b.start_timestamp_ms));
+    pieces
 }
 
 /// Emit a `retranscription-progress` event through `sink`.
@@ -723,21 +795,14 @@ async fn get_configured_whisper_model(pool: Option<&SqlitePool>) -> Result<Strin
 // ============================================================================
 // POST-MEETING AUTO-REFINE
 //
-// After a live recording finishes (fast model, low latency), best-effort
-// re-run the finalized audio through this same retranscription pipeline
-// with a higher-accuracy model in the background, and upgrade the stored
-// transcript in place. Triggered by `recording_commands::trigger_post_meeting_refine`
-// once the frontend has a `meeting_id` for the just-saved meeting (the Rust
-// `stop_recording` command itself never has one — the `meetings` row, and
-// its id, is created by the frontend's follow-up `api_save_transcript` call).
+// The live pass has to cut speech at every short pause to keep up. Once the
+// call is over, the recording goes through this same pipeline in longer
+// pieces and the result replaces the live transcript. Triggered by
+// `recording_service::post_meeting_refine`.
 // ============================================================================
 
-/// High-accuracy models to refine with, in priority order. large-v3-q5_0 is
-/// preferred (near-identical accuracy to large-v3 at roughly a third of the
-/// size/decode time); large-v3 is the fallback if only the full-precision
-/// file is on disk. Whichever of these is already the live model is treated
-/// as "nothing to gain" (see `run_auto_refine`).
-const AUTO_REFINE_MODEL_CANDIDATES: &[&str] = &["large-v3-q5_0", "large-v3"];
+/// One refine at a time: a short call can end while the last is still running.
+static AUTO_REFINE_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Kick off a best-effort background auto-refine of a just-finished meeting.
 /// Never blocks the caller: spawns its own tokio task and returns
@@ -777,11 +842,9 @@ pub fn spawn_auto_refine(
     });
 }
 
-/// Decide whether an auto-refine pass is worth running, and if so, run it
-/// through the same `start_retranscription` pipeline manual retranscription
-/// uses. Returns `Err` for any skip reason (disabled, already-best model,
-/// better model not downloaded, collision with an in-flight retranscription)
-/// as well as genuine failures — callers only care that it's not `Ok`.
+/// Run a just-finished meeting through the pipeline manual retranscription
+/// uses. `Err` covers both "nothing to do" (turned off, no audio) and real
+/// failures — callers only care that it's not `Ok`.
 async fn run_auto_refine(
     sink: SharedEventSink,
     pool: Option<SqlitePool>,
@@ -793,51 +856,14 @@ async fn run_auto_refine(
     if !prefs.auto_refine {
         return Err(anyhow!("auto-refine disabled in recording preferences"));
     }
+    find_audio_file(Path::new(&meeting_folder_path))?;
 
-    // Yield to a user-initiated retranscription rather than collide with it.
-    // (This is a courtesy early-out; the real race safety is the
-    // RetranscriptionGuard acquired inside start_retranscription below.)
-    if RETRANSCRIPTION_IN_PROGRESS.load(Ordering::SeqCst) {
-        return Err(anyhow!(
-            "retranscription already in progress, skipping auto-refine"
-        ));
+    let _turn = AUTO_REFINE_TURN.lock().await;
+    while is_retranscription_in_progress() {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     }
 
-    // Which model was used live? Only worth refining if a strictly
-    // higher-accuracy one is available.
-    let live_model = get_configured_whisper_model(pool.as_ref()).await?;
-    if AUTO_REFINE_MODEL_CANDIDATES.contains(&live_model.as_str()) {
-        return Err(anyhow!(
-            "live model '{}' is already the high-accuracy tier, nothing to gain",
-            live_model
-        ));
-    }
-
-    // Pick the best candidate that's actually downloaded — never trigger a
-    // multi-GB download just to auto-refine.
-    let available = crate::whisper_engine::whisper_get_available_models()
-        .await
-        .map_err(|e| anyhow!(e))?;
-    let target_model = AUTO_REFINE_MODEL_CANDIDATES.iter().find_map(|candidate| {
-        available
-            .iter()
-            .find(|m| {
-                m.name == *candidate
-                    && matches!(m.status, crate::whisper_engine::ModelStatus::Available)
-            })
-            .map(|_| candidate.to_string())
-    });
-    let Some(target_model) = target_model else {
-        return Err(anyhow!(
-            "no higher-accuracy model downloaded (checked {:?}), skipping",
-            AUTO_REFINE_MODEL_CANDIDATES
-        ));
-    };
-
-    info!(
-        "✨ Auto-refine starting for meeting {}: live model '{}' -> '{}'",
-        meeting_id, live_model, target_model
-    );
+    info!("✨ Auto-refine starting for meeting {}", meeting_id);
     let _ = sink.emit_event(
         "meeting-refining",
         &serde_json::json!({ "meeting_id": meeting_id }),
@@ -848,8 +874,8 @@ async fn run_auto_refine(
         pool,
         meeting_id.clone(),
         meeting_folder_path.clone(),
-        None, // language: keep whatever auto-detect the live pass used
-        Some(target_model.clone()),
+        None, // the language the call was recorded in
+        Some(crate::whisper_engine::T3_MODEL.to_string()),
         None,
     )
     .await;
@@ -872,8 +898,8 @@ async fn run_auto_refine(
                 );
             }
             info!(
-                "✨ Auto-refine complete for meeting {} ({} segments, model '{}')",
-                meeting_id, res.segments_count, target_model
+                "✨ Auto-refine complete for meeting {} ({} segments)",
+                meeting_id, res.segments_count
             );
             let _ = sink.emit_event(
                 "meeting-refined",
@@ -1041,6 +1067,41 @@ mod tests {
 
         // Reset for other tests
         RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn test_join_tracks_keeps_conversation_order() {
+        let speech = |source, ranges: &[(f64, f64)]| {
+            let segments = ranges.iter().map(|&(start, end)| SpeechSegment {
+                samples: vec![0.1; ((end - start) * 16_000.0) as usize],
+                start_timestamp_ms: start * 1000.0,
+                end_timestamp_ms: end * 1000.0,
+                confidence: 0.9,
+                source: DeviceType::Microphone,
+            });
+            (vec![0.1; 20 * 16_000], tag_source(segments.collect(), source))
+        };
+        let tracks = [
+            speech(DeviceType::System, &[(0.0, 3.0), (6.0, 7.0), (8.0, 9.0)]),
+            speech(DeviceType::Microphone, &[(3.5, 5.5), (6.0, 7.0)]),
+        ];
+        let order: Vec<_> = join_tracks(&tracks, |_, _| false)
+            .iter()
+            .map(|p| (p.source, p.start_timestamp_ms, p.end_timestamp_ms))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (DeviceType::System, 0.0, 3000.0),
+                (DeviceType::Microphone, 3500.0, 7000.0),
+                (DeviceType::System, 6000.0, 9000.0),
+            ]
+        );
+
+        let mut quiet = speech(DeviceType::System, &[(0.0, 1.0)]).1;
+        quiet[0].samples.fill(0.001);
+        assert!(tag_source(quiet.clone(), DeviceType::System).is_empty());
+        assert_eq!(tag_source(quiet, DeviceType::Microphone).len(), 1);
     }
 
     #[test]
