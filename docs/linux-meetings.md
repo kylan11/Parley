@@ -65,6 +65,8 @@ cargo test --locked -p parley-core --lib --features vulkan
 ./build.sh vulkan
 ```
 
+SPIRV-Tools 1.4.370 rejects a shader in the bundled whisper.cpp and llama.cpp, and the build then stops at link time with undefined `set_rows_*_rte` symbols. Until both crates drop the duplicate `rte.glsl` include, put a `glslc` built with SPIRV-Tools 1.4.363 first on `PATH`, for example shaderc 2026.4 from the Arch Linux Archive.
+
 For distribution, collect notices for the bundled dependencies in `THIRD-PARTY-NOTICES.txt`. Inspect the extracted AppImage and Git author, committer and tagger details before publishing.
 
 ```sh
