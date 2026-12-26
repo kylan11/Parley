@@ -15,7 +15,7 @@ pub fn speech_model() -> &'static str {
 
 pub fn speech_description() -> &'static str {
     if configured() {
-        "Codex Voice streams microphone and system audio to OpenAI during recording. T3 Code handles local fallback, imports and manual retranscription."
+        "Codex Voice streams microphone and system audio to OpenAI during recording. Local fallback is optional in Recording settings. T3 Code handles imports and manual retranscription."
     } else {
         "T3 Code transcribes audio locally. Keep it running during calls."
     }

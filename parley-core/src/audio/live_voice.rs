@@ -18,8 +18,8 @@ pub fn configured() -> bool {
 
 fn executable() -> Option<std::path::PathBuf> {
     std::env::var_os("PARLEY_LIVE_VOICE")
+        .filter(|value| !value.is_empty())
         .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute())
 }
 
 #[derive(Deserialize)]
@@ -178,30 +178,71 @@ impl Channel {
     }
 }
 
+enum Connection {
+    Streaming(mpsc::Sender<String>),
+    Disconnected,
+    Stopping,
+}
+
 pub(super) struct Voice {
     sink: SharedEventSink,
-    frames: Option<mpsc::Sender<String>>,
+    connection: Connection,
+    local_fallback: bool,
     events: mpsc::UnboundedReceiver<Message>,
     mic: Channel,
     system: Channel,
     waiting: VecDeque<SpeechTurn>,
 }
 
-fn warn(sink: &SharedEventSink) {
-    log::warn!("Live voice disconnected. Switching to local transcription.");
+fn warn(sink: &SharedEventSink, local_fallback: bool) {
+    let message = if local_fallback {
+        "Live voice is unavailable. Switching to local transcription with T3 Code."
+    } else {
+        "Live voice is unavailable. Recording continues without new captions. Local fallback is off."
+    };
+    log::warn!("{message}");
     let _ = sink.emit_event(
         "transcription-error",
         &serde_json::json!({
             "error":"Live voice disconnected",
-            "userMessage":"Live voice is unavailable. T3 Code is transcribing locally.",
+            "userMessage":message,
             "actionable":false
         }),
     );
 }
 
 impl Voice {
-    pub fn start(sink: SharedEventSink, language: &str) -> Option<Self> {
-        let mut child = Command::new(executable()?)
+    pub fn start(sink: SharedEventSink, language: &str, local_fallback: bool) -> Option<Self> {
+        let path = executable()?;
+        let (tx, events) = mpsc::unbounded_channel();
+        // Only a missing configuration selects standalone local transcription.
+        let connection = match Self::connect(&path, language, tx) {
+            Some(frames) => Connection::Streaming(frames),
+            None => {
+                warn(&sink, local_fallback);
+                Connection::Disconnected
+            }
+        };
+        Some(Self {
+            sink,
+            connection,
+            local_fallback,
+            events,
+            mic: Channel::default(),
+            system: Channel::default(),
+            waiting: VecDeque::new(),
+        })
+    }
+
+    fn connect(
+        path: &std::path::Path,
+        language: &str,
+        tx: mpsc::UnboundedSender<Message>,
+    ) -> Option<mpsc::Sender<String>> {
+        if !path.is_absolute() {
+            return None;
+        }
+        let mut child = Command::new(path)
             .arg(language)
             .env_remove("LD_LIBRARY_PATH")
             .env_remove("LD_PRELOAD")
@@ -212,12 +253,10 @@ impl Voice {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|_| warn(&sink))
             .ok()?;
         let mut input = child.stdin.take()?;
         let mut lines = BufReader::new(child.stdout.take()?).lines();
         let (frames, mut rx) = mpsc::channel::<String>(160);
-        let (tx, events) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             let mut stopping = false;
             loop {
@@ -242,18 +281,15 @@ impl Voice {
             drop(tx);
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         });
-        Some(Self {
-            sink,
-            frames: Some(frames),
-            events,
-            mic: Channel::default(),
-            system: Channel::default(),
-            waiting: VecDeque::new(),
-        })
+        Some(frames)
     }
 
     pub fn connected(&self) -> bool {
-        self.frames.is_some()
+        matches!(self.connection, Connection::Streaming(_))
+    }
+
+    pub fn use_local(&self) -> bool {
+        self.local_fallback && matches!(self.connection, Connection::Disconnected)
     }
 
     fn channel(&mut self, source: DeviceType) -> &mut Channel {
@@ -271,17 +307,21 @@ impl Voice {
         let audio = STANDARD.encode(crate::whisper_engine::pcm16(pcm));
         let source = default_speaker_for_source(source).0;
         let line = format!("{{\"source\":\"{source}\",\"audio\":\"{audio}\"}}\n");
-        if self.frames.as_ref().unwrap().try_send(line).is_err() {
-            self.disconnect();
+        if let Connection::Streaming(frames) = &self.connection {
+            if frames.try_send(line).is_err() {
+                self.disconnect();
+            }
         }
     }
 
     fn disconnect(&mut self) {
-        if self.frames.take().is_some() {
+        if self.connected() {
+            self.connection = Connection::Disconnected;
             self.events.close();
-            self.mic = Channel::default();
-            self.system = Channel::default();
-            warn(&self.sink);
+            while let Ok(message) = self.events.try_recv() {
+                self.receive(message);
+            }
+            warn(&self.sink, self.local_fallback);
         }
     }
 
@@ -309,15 +349,16 @@ impl Voice {
         }
         self.system.preview(DeviceType::System, &self.sink);
         self.mic.preview(DeviceType::Microphone, &self.sink);
-        self.flush(sender, !self.connected());
+        self.flush(sender);
     }
 
-    fn flush(&mut self, sender: &mpsc::UnboundedSender<SpeechTurn>, force: bool) {
+    fn flush(&mut self, sender: &mpsc::UnboundedSender<SpeechTurn>) {
         while let Some(mut turn) = self.waiting.pop_front() {
+            let connected = self.connected();
             let channel = self.channel(turn.source);
             let elapsed = channel.now - turn.start - turn.samples.len() as f64 / 16000.0;
             // Captions can trail the last spoken word, especially during connection setup.
-            if !force
+            if connected
                 && elapsed < 4.0
                 && (channel.text.is_empty()
                     || (elapsed > 0.0 && elapsed < 1.1)
@@ -327,22 +368,24 @@ impl Voice {
                 break;
             }
             channel.finish(&mut turn);
-            let _ = sender.send(turn);
+            // An uncaptioned turn goes to T3, so never forward silence from a live session.
+            if turn.caption.is_some() || self.use_local() {
+                let _ = sender.send(turn);
+            }
         }
     }
 
     pub async fn stop(&mut self, sender: &mpsc::UnboundedSender<SpeechTurn>) {
-        if self.frames.take().is_none() {
-            self.flush(sender, true);
-            return;
+        if self.connected() {
+            self.connection = Connection::Stopping;
+            let _ = tokio::time::timeout(Duration::from_secs(3), async {
+                while let Some(message) = self.events.recv().await {
+                    self.receive(message);
+                }
+            })
+            .await;
         }
-        let _ = tokio::time::timeout(Duration::from_secs(3), async {
-            while let Some(message) = self.events.recv().await {
-                self.receive(message);
-            }
-        })
-        .await;
-        self.flush(sender, true);
+        self.flush(sender);
     }
 }
 
@@ -425,28 +468,87 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn disconnect_emits_one_warning_and_releases_audio_for_local_recovery() {
-        let log = Arc::new(RecordingSink::new());
-        let (frames, _reader) = mpsc::channel(4);
+    fn streaming(
+        log: &Arc<RecordingSink>,
+        local_fallback: bool,
+    ) -> (Voice, mpsc::UnboundedSender<Message>) {
+        let (frames, _) = mpsc::channel(4);
         let (tx, events) = mpsc::unbounded_channel();
-        let mut voice = Voice {
+        let voice = Voice {
             sink: log.clone(),
-            frames: Some(frames),
+            connection: Connection::Streaming(frames),
+            local_fallback,
             events,
             mic: Channel::default(),
             system: Channel::default(),
             waiting: VecDeque::new(),
         };
+        (voice, tx)
+    }
+
+    #[tokio::test]
+    async fn an_empty_channel_never_requests_local_speech_on_timeout_or_stop() {
+        for enabled in [false, true] {
+            let log = Arc::new(RecordingSink::new());
+            let (mut voice, tx) = streaming(&log, enabled);
+            let (sender, mut receiver) = mpsc::unbounded_channel();
+            let mut quiet = turn(1);
+            quiet.source = DeviceType::Microphone;
+            voice.queue(quiet);
+            voice.mic.now = 5.1;
+            voice.poll(&sender);
+            assert!(voice.waiting.is_empty());
+            assert!(!voice.use_local());
+            voice.queue(turn(1));
+            drop(tx);
+            voice.stop(&sender).await;
+            assert!(receiver.try_recv().is_err());
+            assert!(log.payloads("transcription-error").is_empty());
+        }
+    }
+
+    #[test]
+    fn disconnect_preserves_pending_words_and_only_opt_in_allows_local_speech() {
+        for enabled in [false, true] {
+            let log = Arc::new(RecordingSink::new());
+            let (mut voice, tx) = streaming(&log, enabled);
+            let (sender, mut receiver) = mpsc::unbounded_channel();
+            tx.send(event("delta", "Domanda")).unwrap();
+            voice.queue(turn(1));
+            drop(tx);
+            voice.poll(&sender);
+            let saved = receiver.try_recv().unwrap();
+            assert_eq!(saved.caption.unwrap().parts(&[]).unwrap(), ["Domanda"]);
+            assert_eq!(voice.use_local(), enabled);
+            voice.queue(turn(2));
+            voice.poll(&sender);
+            assert_eq!(receiver.try_recv().is_ok(), enabled);
+            assert!(receiver.try_recv().is_err());
+            let errors = log.payloads("transcription-error");
+            assert_eq!(errors.len(), 1);
+            assert_eq!(
+                errors[0]["userMessage"]
+                    .as_str()
+                    .unwrap()
+                    .contains("T3 Code"),
+                enabled
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_audio_write_drains_queued_captions_before_stop() {
+        let log = Arc::new(RecordingSink::new());
+        let (mut voice, tx) = streaming(&log, false);
         let (sender, mut receiver) = mpsc::unbounded_channel();
         tx.send(event("delta", "partial")).unwrap();
+        voice.audio(DeviceType::System, &[0.1; 800], 0.6);
+        assert!(!voice.connected());
         voice.queue(turn(1));
-        drop(tx);
-        voice.poll(&sender);
-        voice.poll(&sender);
-        let recovered = receiver.try_recv().unwrap();
-        assert!(recovered.caption.is_none());
-        assert_eq!(recovered.samples.len(), 16000);
-        assert_eq!(log.payloads("transcription-error").len(), 1);
+        voice.queue(turn(2));
+        voice.stop(&sender).await;
+        let saved = receiver.try_recv().unwrap();
+        assert_eq!(saved.caption.unwrap().parts(&[]).unwrap(), ["partial"]);
+        assert!(receiver.try_recv().is_err());
     }
 }

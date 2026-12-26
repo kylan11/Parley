@@ -115,6 +115,21 @@ pub fn page(view: &Entity<SettingsView>, cx: &mut Context<SettingsView>) -> Sett
             .description(if parley_core::audio::live_voice::configured() { "When off, save only the live transcript and meeting notes." } else { "When off, audio is deleted once the final transcript is saved, or after 7 days if that fails." })
             .keywords(["auto-save", "recordings"]),
             SettingItem::new(
+                "Local transcription fallback",
+                SettingField::switch(
+                    |cx: &App| SettingsCache::global(cx).recording.local_voice_fallback,
+                    {
+                        let view = view.clone();
+                        move |val: bool, cx: &mut App| {
+                            set_recording(cx, &view, |prefs| prefs.local_voice_fallback = val);
+                        }
+                    },
+                )
+                .default_value(false),
+            )
+            .description("Switch to T3 Code if Codex Voice cannot start or disconnects. Applies to the next recording.")
+            .keywords(["voice", "fallback", "local", "T3 Code"]),
+            SettingItem::new(
                 "Live action items",
                 SettingField::switch(
                     |cx: &App| SettingsCache::global(cx).features.live_action_items,

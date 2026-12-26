@@ -422,8 +422,14 @@ impl RecordingManager {
         self.recording_saver.set_meeting_name(name);
     }
 
-    pub fn start_voice(&mut self, sink: crate::events::SharedEventSink, language: &str) {
-        self.pipeline_manager.start_voice(sink, language);
+    pub fn start_voice(
+        &mut self,
+        sink: crate::events::SharedEventSink,
+        language: &str,
+        local_fallback: bool,
+    ) {
+        self.pipeline_manager
+            .start_voice(sink, language, local_fallback);
     }
 
     /// See [`RecordingSaver::set_final_pass_info`].

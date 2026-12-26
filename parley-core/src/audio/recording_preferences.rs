@@ -35,6 +35,9 @@ pub struct RecordingPreferences {
     /// transcript is unaffected when off. Defaults on.
     #[serde(default = "default_true")]
     pub streaming_partials: bool,
+    /// Switch to T3 Code only if the live helper fails to start or disconnects.
+    #[serde(default)]
+    pub local_voice_fallback: bool,
     /// Unload the Whisper model from memory after each recording stops
     /// instead of keeping it resident (see #47). Off by default: keeping
     /// the model loaded avoids paying the (multi-second, on some hardware
@@ -111,6 +114,7 @@ impl Default for RecordingPreferences {
             show_recording_notification: true,
             auto_refine: true,
             streaming_partials: true,
+            local_voice_fallback: false,
             unload_model_after_recording: false,
             offline_diarization_on_import: true,
             meeting_autodetect: MeetingAutoDetect::default(),
@@ -586,6 +590,25 @@ mod unload_after_stop_tests {
         });
         let prefs: RecordingPreferences = serde_json::from_value(json).unwrap();
         assert!(!prefs.unload_model_after_recording);
+    }
+
+    #[test]
+    fn local_voice_fallback_requires_explicit_opt_in() {
+        assert!(!RecordingPreferences::default().local_voice_fallback);
+        let mut json = serde_json::json!({
+            "save_folder": "/tmp/x",
+            "auto_save": true,
+            "file_format": "mp4",
+        });
+        let prefs: RecordingPreferences = serde_json::from_value(json.clone()).unwrap();
+        assert!(!prefs.local_voice_fallback);
+        json["local_voice_fallback"] = true.into();
+        let prefs: RecordingPreferences = serde_json::from_value(json).unwrap();
+        assert!(prefs.local_voice_fallback);
+        assert_eq!(
+            serde_json::to_value(prefs).unwrap()["local_voice_fallback"],
+            true
+        );
     }
 
     #[test]

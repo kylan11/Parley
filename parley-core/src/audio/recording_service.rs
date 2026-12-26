@@ -612,7 +612,7 @@ pub async fn start(
     });
 
     let live_sink = super::live_feed::start(ctx.sink.clone(), &meeting_id);
-    manager.start_voice(live_sink.clone(), &language);
+    manager.start_voice(live_sink.clone(), &language, preferences.local_voice_fallback);
     // Start recording with resolved devices
     let transcription_receiver = match manager
         .start_recording(

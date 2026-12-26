@@ -835,7 +835,7 @@ impl AudioPipeline {
                 segment.start_timestamp_ms,
                 segment.end_timestamp_ms,
             );
-            if self.partial_sender.is_some() && !self.voice.as_ref().is_some_and(Voice::connected) {
+            if self.partial_sender.is_some() && self.voice.as_ref().is_none_or(Voice::use_local) {
                 let speech = self.speech(turn);
                 if let Some(sender) = &self.partial_sender {
                     let _ = sender.send(speech);
@@ -903,8 +903,13 @@ impl AudioPipelineManager {
         }
     }
 
-    pub fn start_voice(&mut self, sink: crate::events::SharedEventSink, language: &str) {
-        self.voice = Voice::start(sink, language);
+    pub fn start_voice(
+        &mut self,
+        sink: crate::events::SharedEventSink,
+        language: &str,
+        local_fallback: bool,
+    ) {
+        self.voice = Voice::start(sink, language, local_fallback);
     }
 
     /// Start the audio pipeline with device information for adaptive buffering
@@ -950,7 +955,7 @@ impl AudioPipelineManager {
         // Streaming partials (None when disabled).
         pipeline.partial_sender = partial_sender;
         pipeline.voice = self.voice.take();
-        pipeline.turns.streaming = pipeline.voice.is_some();
+        pipeline.turns.streaming = pipeline.voice.as_ref().is_some_and(Voice::connected);
 
         let handle = tokio::spawn(async move { pipeline.run().await });
 

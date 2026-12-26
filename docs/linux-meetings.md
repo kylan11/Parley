@@ -4,11 +4,11 @@ The [personal branch](https://github.com/kylan11/Parley/tree/personal) builds on
 
 ## Install from a release
 
-Use the [Linux archive](https://github.com/kylan11/Parley/releases/tag/v0.6.1-11) on x86-64. The desktop needs PipeWire, a working tray, notification actions, Vulkan, FUSE 3 and the usual X11 libraries. The helper uses system Python and FFmpeg. On a machine with managed packages, upgrade the recorder and helper together through the package manager. For a manual install, run these commands in an empty directory.
+Use the [Linux archive](https://github.com/kylan11/Parley/releases/tag/v0.6.1-12) on x86-64. The desktop needs PipeWire, a working tray, notification actions, Vulkan, FUSE 3 and the usual X11 libraries. The helper uses system Python and FFmpeg. On a machine with managed packages, upgrade the recorder and helper together through the package manager. For a manual install, run these commands in an empty directory.
 
 ```sh
 set -eu
-tag=v0.6.1-11
+tag=v0.6.1-12
 base=https://github.com/kylan11/Parley/releases/download/$tag
 file=parley-meetings-${tag#v}-x86_64.tar.gz
 curl -fLO "$base/$file"
@@ -19,7 +19,7 @@ sudo install -Dm755 t3-transcribe /usr/bin/t3-transcribe
 install -Dm755 Parley-0.6.1-x86_64.AppImage "$HOME/.local/bin/parley-meetings"
 ```
 
-Open T3 Code, select a local voice model that supports Italian and English and try dictation. Run `t3-transcribe --check` as the desktop user. It prints the selected model when the worker is ready. Keep T3 running throughout each call. The helper also accepts a WAV file with `-f` or 16 kHz mono signed PCM16 on standard input with `--pcm`. The latter accepts `--preview` and both accept `-l auto`, `-l it` or `-l en`. Other clients can use the helper with the recorder closed.
+For local transcription, open T3 Code, select a local voice model that supports Italian and English and try dictation. Run `t3-transcribe --check` as the desktop user. It prints the selected model when the worker is ready. Keep T3 running during local calls. The helper also accepts a WAV file with `-f` or 16 kHz mono signed PCM16 on standard input with `--pcm`. The latter accepts `--preview` and both accept `-l auto`, `-l it` or `-l en`. Other clients can use the helper with the recorder closed.
 
 The [speech helper](../scripts/t3-transcribe) asks the local T3 CLI for a ten-minute session with `orchestration:operate` access. This scope grants more than transcription. The helper caches the credential in your private runtime directory and sends audio to the local T3 process. Summary providers can receive transcript text. Check the provider settings before enabling automatic summaries.
 
@@ -29,7 +29,9 @@ Run `parley-meetings` and choose a microphone and system output. To use local ca
 
 The standalone package uses T3 Code locally. An installation with a separate Codex Voice helper can set `PARLEY_LIVE_VOICE` to its absolute executable path before starting Parley. **The helper receives microphone and system audio throughout recording and sends it to OpenAI through Codex**, even with the recording view closed and no assistant running. Use it only when permitted. Check the service environment as well as your shell. Restart without this variable to return to local speech.
 
-With Voice configured, Parley saves the live captions, refines speaker labels and summarizes the saved transcript. T3 Code handles missing speech, disconnections, imports and manual retranscription. With **Keep call audio** off there is no saved recording for a retry.
+With Voice configured, Parley saves the live captions, refines speaker labels and summarizes the saved transcript. Silence and gaps in captions never trigger local transcription. If Voice cannot start or disconnects, Parley warns you and keeps the captions it received. By default, recording continues without new captions.
+
+To switch to T3 Code on a Voice failure, enable **Settings → Recording → Local transcription fallback** before recording and keep T3 Code running. The switch is off by default. Imports and **Retranscribe audio** always use T3 Code. Turn on **Keep call audio** before the call if you want to retry later.
 
 The helper is separate from the archive. Parley passes the language as the first argument and writes newline-delimited JSON to stdin. Each line contains a `source` (`mic` or `system`) and `audio` (base64 mono 16 kHz signed 16-bit little-endian PCM). On stdout the helper prefixes each JSON line with `PARLEY ` and sends `source`, `event` (`ready`, `delta`, `done` or `error`) and `text`. Deltas append to the current text. Parley sends `{"stop":true}` at the end. The helper must also close both sessions on EOF.
 
