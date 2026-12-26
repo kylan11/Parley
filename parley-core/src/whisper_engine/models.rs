@@ -67,7 +67,7 @@ pub async fn whisper_get_available_models() -> Result<Vec<ModelInfo>, String> {
 }
 
 pub fn discover_models_standalone() -> Result<Vec<ModelInfo>, String> {
-    Ok(super::t3::catalog())
+    Ok(super::speech::catalog())
 }
 
 pub async fn whisper_has_available_models() -> Result<bool, String> {
@@ -98,8 +98,8 @@ pub async fn whisper_validate_model_ready_with_config(
     _pool: Option<&sqlx::SqlitePool>,
 ) -> Result<String, String> {
     let engine = WHISPER_ENGINE.lock().unwrap().clone().ok_or("Speech engine not initialized")?;
-    engine.load_model("T3 Code").await.map_err(|e| e.to_string())?;
-    Ok("T3 Code".into())
+    engine.load_model(super::speech_model()).await.map_err(|e| e.to_string())?;
+    Ok(super::speech_model().into())
 }
 
 pub async fn whisper_get_models_directory() -> Result<String, String> {

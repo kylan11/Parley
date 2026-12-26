@@ -6,7 +6,7 @@ use super::constants::AUDIO_EXTENSIONS;
 use crate::audio::decoder::{decode_audio_file_with_progress, ProgressCallback};
 use super::recording_state::DeviceType;
 use super::speech_pieces::join_neighbours;
-use super::transcription::worker::SYSTEM_AUDIO_SILENCE_THRESHOLD;
+use super::transcription::worker::is_faint;
 use crate::audio::vad::{get_speech_chunks_with_progress, SpeechSegment};
 use crate::config::DEFAULT_WHISPER_MODEL;
 use crate::database::repositories::setting::SettingsRepository;
@@ -339,6 +339,7 @@ async fn run_retranscription(
                 Ok((track, tag_source(segments, source)))
             })
             .collect::<Result<Vec<_>>>()
+            .map(drop_mic_copies)
     })
     .await
     .map_err(|e| anyhow!("VAD task panicked: {}", e))?
@@ -599,22 +600,35 @@ async fn run_retranscription(
     })
 }
 
-/// Tag `segments` with the channel they came from, leaving out system audio
-/// too quiet to be a participant (the live worker drops the same).
+/// Tag `segments` with the channel they came from.
 fn tag_source(segments: Vec<SpeechSegment>, source: DeviceType) -> Vec<SpeechSegment> {
     segments
         .into_iter()
-        .filter(|s| {
-            let energy = s.samples.iter().map(|x| x * x).sum::<f32>() / s.samples.len().max(1) as f32;
-            source == DeviceType::Microphone || energy >= SYSTEM_AUDIO_SILENCE_THRESHOLD
-        })
         .map(|s| SpeechSegment { source, ..s })
         .collect()
 }
 
+type Track = (Vec<f32>, Vec<SpeechSegment>);
+
+/// Leave out faint system audio heard while the mic talks (the live pipeline
+/// drops the same). The system track comes first.
+fn drop_mic_copies(mut tracks: Vec<Track>) -> Vec<Track> {
+    if let [(_, system), (_, mic)] = &mut tracks[..] {
+        system.retain(|s| {
+            let (start, end) = (s.start_timestamp_ms, s.end_timestamp_ms);
+            let talked: f64 = mic
+                .iter()
+                .map(|m| (m.end_timestamp_ms.min(end) - m.start_timestamp_ms.max(start)).max(0.0))
+                .sum();
+            !is_faint(&s.samples) || talked * 2.0 <= end - start
+        });
+    }
+    tracks
+}
+
 /// Join each track's segments into pieces and merge the tracks in time order.
 fn join_tracks(
-    tracks: &[(Vec<f32>, Vec<SpeechSegment>)],
+    tracks: &[Track],
     different_voices: impl Fn(&[f32], &[f32]) -> bool,
 ) -> Vec<SpeechSegment> {
     let mut pieces = Vec::new();
@@ -853,6 +867,9 @@ async fn run_auto_refine(
 ) -> Result<()> {
     // Preference check.
     let prefs = super::recording_preferences::load_recording_preferences(pool.clone()).await?;
+    if super::live_voice::configured() {
+        return Err(anyhow!("keeping the live voice transcript"));
+    }
     if !prefs.auto_refine {
         return Err(anyhow!("auto-refine disabled in recording preferences"));
     }
@@ -875,7 +892,7 @@ async fn run_auto_refine(
         meeting_id.clone(),
         meeting_folder_path.clone(),
         None, // the language the call was recorded in
-        Some(crate::whisper_engine::T3_MODEL.to_string()),
+        Some(crate::whisper_engine::speech_model().to_string()),
         None,
     )
     .await;
@@ -1098,10 +1115,13 @@ mod tests {
             ]
         );
 
-        let mut quiet = speech(DeviceType::System, &[(0.0, 1.0)]).1;
-        quiet[0].samples.fill(0.001);
-        assert!(tag_source(quiet.clone(), DeviceType::System).is_empty());
-        assert_eq!(tag_source(quiet, DeviceType::Microphone).len(), 1);
+        let mut system = speech(DeviceType::System, &[(0.0, 2.0), (3.0, 5.0), (6.0, 8.0)]);
+        system.1[0].samples.fill(0.001);
+        system.1[1].samples.fill(0.001);
+        let mic = speech(DeviceType::Microphone, &[(3.5, 8.0)]);
+        let kept = drop_mic_copies(vec![system, mic]).remove(0).1;
+        let starts: Vec<_> = kept.iter().map(|s| s.start_timestamp_ms).collect();
+        assert_eq!(starts, [0.0, 6000.0], "only the faint one the mic talks over goes");
     }
 
     #[test]

@@ -24,6 +24,7 @@ use parley_core::audio::recording_phase::{RecordingPhase, RecordingSnapshot};
 use parley_core::audio::recording_preferences::{self, RecordingPreferences};
 use parley_core::audio::recording_service::{self, RecordingArgs, StartRequest};
 use parley_core::audio::simple_level_monitor;
+use parley_core::audio::transcription::set_page_open;
 use parley_core::audio::transcription::TranscriptUpdate;
 use parley_core::calendar::{autolink, service as calendar_service};
 use parley_core::database::repositories::setting::{
@@ -75,7 +76,6 @@ struct PartialUpdatePayload {
     /// "mic" | "system"
     source: String,
     text: String,
-    #[allow(dead_code)]
     utterance_id: u64,
 }
 
@@ -189,7 +189,7 @@ pub struct RecordingView {
     scroller: Entity<MessageScrollerState>,
     /// In-progress preview text keyed by source ("mic" | "system"), from
     /// `transcript-partial` — replaced by the final row once it lands.
-    partials: HashMap<String, String>,
+    partials: HashMap<String, PartialUpdatePayload>,
     levels: Levels,
     /// Ballistics-smoothed linear levels actually drawn (see `logic::meter_step`).
     displayed_levels: Levels,
@@ -307,9 +307,11 @@ impl RecordingView {
         this.subscribe_to_core_events(cx);
         this.subscribe_to_selects(cx);
         this.start_elapsed_ticker(cx);
+        set_page_open(true);
         // Closing to tray removes the window and drops this view, but the
         // monitor session lives in core — close its streams with the view.
         cx.on_release(|this, _cx| {
+            set_page_open(false);
             if this.meter_source != MeterSource::Off {
                 let _ = this.meter_tx.send(MeterSource::Off);
             }
@@ -459,12 +461,14 @@ impl RecordingView {
     /// The page came on screen.
     pub fn on_show(&mut self, cx: &mut Context<Self>) {
         self.on_screen = true;
+        set_page_open(true);
         self.sync_level_monitor(cx);
     }
 
     /// The page went off screen: close the level meter's capture streams.
     pub fn on_leave(&mut self, cx: &mut Context<Self>) {
         self.on_screen = false;
+        set_page_open(false);
         self.sync_level_monitor(cx);
     }
 
@@ -540,10 +544,9 @@ impl RecordingView {
             }
             "transcript-partial" => {
                 if let Some(update) = event.decode::<PartialUpdatePayload>() {
-                    if update.text.is_empty() {
-                        self.partials.remove(&update.source);
-                    } else {
-                        self.partials.insert(update.source, update.text);
+                    self.drop_partial(&update.source, update.utterance_id);
+                    if !update.text.is_empty() {
+                        self.partials.entry(update.source.clone()).or_insert(update);
                     }
                     cx.notify();
                 }
@@ -730,9 +733,16 @@ impl RecordingView {
         });
     }
 
+    /// Forget the preview of a turn, or of one before it. The preview of a later
+    /// turn stays.
+    fn drop_partial(&mut self, source: &str, utterance_id: u64) {
+        if self.partials.get(source).is_some_and(|p| p.utterance_id <= utterance_id) {
+            self.partials.remove(source);
+        }
+    }
+
     fn apply_transcript_update(&mut self, update: TranscriptUpdate, cx: &mut Context<Self>) {
-        // The final segment supersedes any partial preview for this source.
-        self.partials.remove(&update.source);
+        self.drop_partial(&update.source, update.utterance_id);
 
         let speaker = update.speaker.clone().unwrap_or_else(|| {
             if update.source == "mic" {
@@ -1027,7 +1037,7 @@ impl Render for RecordingView {
         let partials: Vec<(String, String)> = self
             .partials
             .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .map(|(k, v)| (k.clone(), v.text.clone()))
             .collect();
 
         let theme = cx.theme().clone();
@@ -1224,7 +1234,7 @@ impl Render for RecordingView {
                     } else {
                         (
                             "Ready when you are",
-                            "Start a recording and the transcript appears here live. Everything stays on this machine.",
+                            "Start a recording and the transcript appears here live.",
                         )
                     };
                     this.child(crate::ui::empty_state(Lucide::AudioLines, title, body, cx))

@@ -12,8 +12,8 @@ pub fn page(view: &Entity<SettingsView>, cx: &mut Context<SettingsView>) -> Sett
         .icon(Icon::new(gpui_kit::assets::IconName::Mic))
         .group(
             SettingGroup::new()
-                .title("T3 Code")
-                .description("Meeting audio uses the local voice model selected in T3 Code. Keep T3 Code running during calls.")
+                .title(parley_core::whisper_engine::speech_model())
+                .description(parley_core::whisper_engine::speech_description())
                 .item(language_item(view)),
         )
         .group(super::glossary::group(view, cx))

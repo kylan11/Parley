@@ -513,7 +513,7 @@ pub async fn start(
         }
     };
     // The final transcription pass needs the audio even when the user keeps none.
-    let record_audio = preferences.auto_save || preferences.auto_refine;
+    let record_audio = preferences.auto_save || (preferences.auto_refine && !super::live_voice::configured());
     let temporary_audio = record_audio && !preferences.auto_save;
     let streaming_partials = preferences.streaming_partials;
 
@@ -611,6 +611,8 @@ pub async fn start(
         spawn_fatal_error_stop(ctx_for_error.clone(), &runtime_handle, error);
     });
 
+    let live_sink = super::live_feed::start(ctx.sink.clone(), &meeting_id);
+    manager.start_voice(live_sink.clone(), &language);
     // Start recording with resolved devices
     let transcription_receiver = match manager
         .start_recording(
@@ -716,11 +718,13 @@ pub async fn start(
         Err(e) => warn!("Speaker diarizer init failed: {}", e),
     }
 
+    let previews = Arc::new(transcription::Previews::default());
     let task_handle = transcription::start_transcription_task(
-        ctx.sink.clone(),
+        live_sink.clone(),
         ctx.pool.clone(),
         transcription_receiver,
         language.clone(),
+        previews.clone(),
     );
     {
         let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
@@ -730,7 +734,13 @@ pub async fn start(
     // Start the streaming-partial preview task (best-effort, additive to the
     // final path). Detached — it ends when the pipeline drops its sender.
     if let Some(rx) = partial_receiver {
-        transcription::start_partial_decode_task(ctx.sink.clone(), rx, language);
+        transcription::start_partial_decode_task(
+            live_sink,
+            ctx.pool.clone(),
+            rx,
+            language,
+            previews,
+        );
     }
 
     // Persist every finished segment for this session (SQLite writer +
@@ -1086,7 +1096,7 @@ pub async fn stop(ctx: RecordingContext, _args: RecordingArgs) -> Result<(), Str
             warn!("⚠️ No Whisper engine found to unload model");
         }
     } else {
-        info!("🧠 All transcript chunks processed. T3 Code manages model residency.");
+        info!("🧠 All transcript chunks processed.");
     }
 
     // Step 4: Finalize recording state and cleanup resources safely

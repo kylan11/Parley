@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 use super::devices::{AudioDevice, DeviceType};
 use super::pipeline::AudioPipelineManager;
 use super::recording_saver::RecordingSaver;
-use super::recording_state::{AudioChunk, PartialAudioChunk, RecordingState};
+use super::recording_state::{RecordingState, SpeechTurn};
 use super::stream::AudioStreamManager;
 
 /// Recording manager that coordinates all audio components
@@ -18,7 +18,7 @@ pub struct RecordingManager {
     /// Receiver for streaming-partial snapshots, produced in `start_recording`
     /// when partials are enabled and claimed once by the command layer (which
     /// owns the event sink needed to emit `transcript-partial` events).
-    partial_receiver: Option<mpsc::UnboundedReceiver<PartialAudioChunk>>,
+    partial_receiver: Option<mpsc::UnboundedReceiver<SpeechTurn>>,
 }
 
 impl RecordingManager {
@@ -40,7 +40,7 @@ impl RecordingManager {
     /// Claim the streaming-partial receiver (available after `start_recording`
     /// when partials are enabled). Returns None if partials are disabled or
     /// already claimed.
-    pub fn take_partial_receiver(&mut self) -> Option<mpsc::UnboundedReceiver<PartialAudioChunk>> {
+    pub fn take_partial_receiver(&mut self) -> Option<mpsc::UnboundedReceiver<SpeechTurn>> {
         self.partial_receiver.take()
     }
 
@@ -58,7 +58,7 @@ impl RecordingManager {
         system_device: Option<Arc<AudioDevice>>,
         auto_save: bool,
         enable_partials: bool,
-    ) -> Result<mpsc::UnboundedReceiver<AudioChunk>> {
+    ) -> Result<mpsc::UnboundedReceiver<SpeechTurn>> {
         info!(
             "Starting recording manager (auto_save: {}, partials: {})",
             auto_save, enable_partials
@@ -72,7 +72,7 @@ impl RecordingManager {
         // "channel closed" completion-signal handoff.
         super::transcription::reset_queue_depth();
         let (transcription_sender, raw_transcription_receiver) =
-            mpsc::unbounded_channel::<AudioChunk>();
+            mpsc::unbounded_channel::<SpeechTurn>();
         let transcription_receiver =
             super::transcription::spawn_counting_forwarder(raw_transcription_receiver);
 
@@ -80,7 +80,7 @@ impl RecordingManager {
         // claims the receiver via take_partial_receiver() and spawns the
         // partial-decode task with its event sink.
         let partial_sender = if enable_partials {
-            let (tx, rx) = mpsc::unbounded_channel::<PartialAudioChunk>();
+            let (tx, rx) = mpsc::unbounded_channel::<SpeechTurn>();
             self.partial_receiver = Some(rx);
             Some(tx)
         } else {
@@ -193,7 +193,7 @@ impl RecordingManager {
     pub async fn start_recording_with_defaults_and_auto_save(
         &mut self,
         auto_save: bool,
-    ) -> Result<mpsc::UnboundedReceiver<AudioChunk>> {
+    ) -> Result<mpsc::UnboundedReceiver<SpeechTurn>> {
         info!("Starting recording with default devices");
 
         let microphone_device = Some(Arc::new(AudioDevice::new(
@@ -420,6 +420,10 @@ impl RecordingManager {
     /// Set the meeting name for this recording session
     pub fn set_meeting_name(&mut self, name: Option<String>) {
         self.recording_saver.set_meeting_name(name);
+    }
+
+    pub fn start_voice(&mut self, sink: crate::events::SharedEventSink, language: &str) {
+        self.pipeline_manager.start_voice(sink, language);
     }
 
     /// See [`RecordingSaver::set_final_pass_info`].

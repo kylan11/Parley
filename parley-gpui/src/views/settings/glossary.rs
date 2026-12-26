@@ -1,4 +1,4 @@
-//! Edit the local vocabulary for T3 transcription.
+//! Edit the vocabulary that corrects transcripts.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -121,7 +121,7 @@ pub fn group(view: &Entity<SettingsView>, cx: &App) -> SettingGroup {
     SettingGroup::new()
         .title("Custom vocabulary")
         .description(
-            "Use comma-separated spellings for words T3 mishears. Corrections apply to finalized segments, including the saved transcript.",
+            "Use comma-separated spellings for words the transcriber mishears. Corrections apply to finalized segments, including the saved transcript.",
         )
         .items(items)
 }

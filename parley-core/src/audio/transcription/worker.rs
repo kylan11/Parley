@@ -1,51 +1,48 @@
 // audio/transcription/worker.rs
 //
-// The transcription task: consumes VAD speech segments, splits them at
-// speaker-turn boundaries, transcribes, diarizes, and emits transcript
-// updates.
+// The transcription task: consumes finished turns, splits them where the
+// speaker changes, transcribes, diarizes, and emits transcript updates.
 //
-// Processing is deliberately SERIAL — one segment at a time, in arrival
+// Processing is deliberately SERIAL — one turn at a time, in arrival
 // order. Ordered emission is what keeps the live transcript chronological,
 // and the cross-source echo dedup (echo_dedup.rs) depends on segments being
 // checked one at a time against previously-accepted ones.
 
 use super::echo_dedup::{EchoDecision, EchoDedup};
 use super::engine::TranscriptionEngine;
-use crate::audio::recording_state::DeviceType;
-use crate::audio::AudioChunk;
+use super::partial_worker::Previews;
+use crate::audio::recording_state::{DeviceType, SpeechTurn};
 use crate::events::{EventSinkExt, SharedEventSink};
+use crate::glossary::correction::Corrector;
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
-/// Mean-square energy below which system audio is bleed, not a participant.
-/// Threshold picked empirically: observed mic speech ~0.005, mic-bleed
-/// system ~0.0001; 0.0005 sits comfortably between.
-pub(crate) const SYSTEM_AUDIO_SILENCE_THRESHOLD: f32 = 0.0005;
+/// Mean-square energy below which system audio heard while the mic talks is a
+/// copy of the mic, not a participant. Threshold picked empirically: observed
+/// mic speech ~0.005, mic-bleed system ~0.0001; 0.0005 sits comfortably between.
+const FAINT: f32 = 0.0005;
+
+pub(crate) fn is_faint(samples: &[f32]) -> bool {
+    samples.iter().map(|x| x * x).sum::<f32>() < FAINT * samples.len() as f32
+}
+
+/// Of the speech handed to the engine.
+const SAMPLE_RATE: f64 = 16_000.0;
 
 /// Granular error types for transcription operations.
 #[derive(Debug, Clone)]
 pub enum TranscriptionError {
     ModelNotLoaded,
-    AudioTooShort { samples: usize, minimum: usize },
     EngineFailed(String),
-    UnsupportedLanguage(String),
 }
 
 impl std::fmt::Display for TranscriptionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ModelNotLoaded => write!(f, "No transcription model is loaded"),
-            Self::AudioTooShort { samples, minimum } => write!(
-                f,
-                "Audio too short: {} samples (minimum {})",
-                samples, minimum
-            ),
             Self::EngineFailed(msg) => write!(f, "Transcription engine failed: {}", msg),
-            Self::UnsupportedLanguage(lang) => {
-                write!(f, "Language '{}' is not supported by this provider", lang)
-            }
         }
     }
 }
@@ -70,6 +67,10 @@ pub struct TranscriptUpdate {
     /// Audio stream tag: "mic" or "system". Distinct from `speaker` (the
     /// human-readable label) — `source` is the raw stream identity.
     pub source: String,
+    /// The turn this belongs to, as in the `transcript-partial` events of the
+    /// same source. A turn with several speakers gives several updates.
+    #[serde(default)]
+    pub utterance_id: u64,
     pub sequence_id: u64,
     pub chunk_start_time: f64, // Legacy field, kept for compatibility
     pub is_partial: bool,
@@ -101,75 +102,80 @@ pub fn default_speaker_for_source(source: DeviceType) -> (&'static str, &'static
     }
 }
 
-/// A speaker-turn sub-chunk queued for transcription, carrying the speaker
-/// embedding the turn-splitter already computed for its samples (when it
-/// did) so diarization doesn't embed the same audio twice.
-struct PendingChunk {
-    chunk: AudioChunk,
+/// What one speaker said within a turn.
+struct Part {
+    speech: SpeechTurn,
+    /// Known when splitting the turn already computed it for these samples.
     embedding: Option<Vec<f32>>,
+    /// Known when a preview already transcribed exactly these samples.
+    text: Option<String>,
 }
 
-/// Split a VAD segment into speaker-turn sub-chunks so back-to-back speakers
-/// (with no silence gap for VAD to cut on) get separate segments and labels.
+/// Split a turn where the speaker changes, so people who follow each other
+/// closely get separate lines and labels.
 ///
 /// Both streams are split: the system stream carries the remote participants
 /// trading turns, and the mic stream carries every voice in the room in a
 /// speakers-not-headphones setup — the same reason both streams are
-/// diarized at all. Short segments, and the no-diarizer case, pass through
+/// diarized at all. Short turns, and the no-diarizer case, pass through
 /// unchanged. The embedding runs off the async runtime (CPU-bound ONNX),
 /// matching how the main diarization step is scheduled.
-async fn split_chunk_by_speaker(chunk: AudioChunk) -> Vec<PendingChunk> {
-    let Some(diarizer) = crate::speaker_diarization::current_diarizer() else {
-        return vec![PendingChunk {
-            chunk,
-            embedding: None,
-        }];
-    };
-
-    let samples = chunk.data.clone();
-    let turns = match tokio::task::spawn_blocking(move || diarizer.speaker_turns(&samples)).await {
-        Ok(turns) => turns,
-        Err(_) => {
-            return vec![PendingChunk {
-                chunk,
-                embedding: None,
-            }]
-        }
-    };
-    if turns.len() <= 1 {
-        // Single speaker throughout (or too short to analyze) — keep the
-        // original chunk, but reuse the whole-segment embedding if the
-        // analysis produced one.
-        let embedding = turns.into_iter().next().and_then(|t| t.embedding);
-        return vec![PendingChunk { chunk, embedding }];
+async fn split_by_speaker(speech: SpeechTurn, text: Option<String>) -> Vec<Part> {
+    let mut speakers = Vec::new();
+    if let Some(diarizer) = crate::speaker_diarization::current_diarizer() {
+        let (samples, pauses) = (speech.samples.clone(), speech.pauses.clone());
+        speakers = tokio::task::spawn_blocking(move || diarizer.speaker_turns(&samples, &pauses))
+            .await
+            .unwrap_or_default();
     }
-
-    let sample_rate = chunk.sample_rate as f64;
-    turns
+    let mut captions = Vec::new();
+    if let Some(caption) = &speech.caption {
+        let cuts: Vec<_> = speakers.iter().skip(1)
+            .map(|s| speech.start + s.start as f64 / SAMPLE_RATE).collect();
+        if let Some(parts) = caption.parts(&cuts) {
+            captions = parts;
+        } else {
+            speakers.clear();
+            captions = caption.parts(&[]).unwrap_or_default();
+        }
+    }
+    if speakers.len() <= 1 {
+        let text = captions.pop().or(text);
+        let embedding = speakers.pop().and_then(|s| s.embedding);
+        return vec![Part { speech, embedding, text }];
+    }
+    speakers
         .into_iter()
-        .map(|turn| PendingChunk {
-            chunk: AudioChunk {
-                data: chunk.data[turn.start..turn.end].to_vec(),
-                sample_rate: chunk.sample_rate,
-                // Offset the recording-relative timestamp into the segment.
-                timestamp: chunk.timestamp + turn.start as f64 / sample_rate,
-                chunk_id: chunk.chunk_id,
-                device_type: chunk.device_type,
+        .enumerate()
+        .map(|(i, speaker)| Part {
+            speech: SpeechTurn {
+                samples: speech.samples[speaker.start..speaker.end].to_vec(),
+                start: speech.start + speaker.start as f64 / SAMPLE_RATE,
+                pauses: Vec::new(),
+                caption: None,
+                ..speech
             },
-            embedding: turn.embedding,
+            embedding: speaker.embedding,
+            text: captions.get(i).cloned(),
         })
         .collect()
 }
 
-/// Serial transcription task: drains the pipeline's segment channel until it
-/// closes, processing every chunk in order. The channel-closed return of
-/// `recv()` doubles as the completion signal — by then every queued chunk
-/// has been pulled and processed, so nothing is ever lost.
+/// The glossary's corrections for live text.
+pub(super) async fn live_corrector(pool: Option<&sqlx::SqlitePool>) -> Option<Corrector> {
+    Corrector::live(&crate::glossary::load(pool?).await)
+}
+
+/// Serial transcription task: drains the pipeline's channel until it closes,
+/// processing every turn in order. The channel-closed return of `recv()`
+/// doubles as the completion signal — by then every queued turn has been
+/// pulled and processed, so nothing is ever lost.
 pub fn start_transcription_task(
     sink: SharedEventSink,
     pool: Option<sqlx::SqlitePool>,
-    mut receiver: tokio::sync::mpsc::UnboundedReceiver<AudioChunk>,
+    mut receiver: tokio::sync::mpsc::UnboundedReceiver<SpeechTurn>,
     language: String,
+    previews: Arc<Previews>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         info!("🚀 Starting transcription task (serial, ordered emission)");
@@ -183,12 +189,7 @@ pub fn start_transcription_task(
         // `whisper_engine::lease` for the full rationale.
         let _live_engine_lease = crate::whisper_engine::LIVE_ENGINE_LEASE.acquire_live();
 
-        let corrector = if let Some(pool) = pool.as_ref() {
-            let vocabulary = crate::glossary::load(pool).await;
-            crate::glossary::correction::Corrector::live(&vocabulary)
-        } else {
-            None
-        };
+        let corrector = live_corrector(pool.as_ref()).await;
 
         let engine = match super::engine::get_or_init_transcription_engine(pool.as_ref()).await {
             Ok(engine) => engine,
@@ -203,203 +204,93 @@ pub fn start_transcription_task(
             }
         };
 
-        if engine.is_model_loaded().await {
-            let model = engine
-                .get_current_model()
-                .await
-                .unwrap_or_else(|| "unknown".to_string());
-            info!(
-                "✅ Transcription task: {} model '{}' is loaded and ready",
-                engine.provider_name(),
-                model
-            );
-        } else {
-            warn!(
-                "⚠️ Transcription task: {} model not loaded - chunks may be skipped",
-                engine.provider_name()
-            );
-        }
-
-        // NOTE: we deliberately do NOT feed a rolling transcript tail to
-        // whisper as an initial prompt on the live path. Live VAD chunks are
-        // short, and whisper.cpp readily regurgitates a growing prompt back
-        // into its output on short audio — producing duplicated,
-        // ever-lengthening lines littered with "..." continuation markers
-        // (it thinks it's mid-sentence). Each chunk is transcribed
-        // independently instead.
-
         // Cross-source echo dedup state (mic bleed of system audio, or vice
         // versa, in speaker-not-headphones setups). See echo_dedup.rs for
         // the full rationale and policy. Lives per recording session.
         let mut echo_dedup = EchoDedup::new();
 
-        // Speaker-turn sub-chunks of the segment currently being processed,
-        // drained before pulling the next VAD segment off the channel.
-        // Splitting here (rather than inside process_chunk) lets every turn
-        // flow through the normal transcribe -> diarize -> emit path with
-        // its own sequence id.
-        let mut pending: VecDeque<PendingChunk> = VecDeque::new();
         let mut processed: u64 = 0;
 
-        loop {
-            let item = match pending.pop_front() {
-                Some(item) => item,
-                None => match receiver.recv().await {
-                    Some(segment) => {
-                        // Segment left the transcription queue — see
-                        // transcription::queue for the accounting this feeds
-                        // (issue #26: queue-depth visibility).
-                        super::queue::dequeued();
-                        pending.extend(split_chunk_by_speaker(segment).await);
-                        match pending.pop_front() {
-                            Some(item) => item,
-                            None => continue,
-                        }
-                    }
-                    // Channel closed and fully drained: the pipeline dropped
-                    // its sender after flushing, and every queued chunk has
-                    // been processed.
-                    None => break,
-                },
-            };
-
-            process_chunk(&engine, item, &sink, &mut echo_dedup, corrector.as_ref(), &language).await;
+        while let Some(turn) = receiver.recv().await {
+            // The turn left the transcription queue — see transcription::queue
+            // for the accounting this feeds (issue #26: queue-depth visibility).
+            super::queue::dequeued();
+            let preview = previews.finish(&turn);
+            let (source, utterance_id, start) = (turn.source, turn.utterance_id, turn.start);
+            let mut kept = false;
+            for part in split_by_speaker(turn, preview).await {
+                kept |= process_part(&engine, part, &sink, &mut echo_dedup, corrector.as_ref(), &language).await;
+            }
+            if !kept {
+                super::partial_worker::emit(&sink, source, utterance_id, start, "");
+            }
             processed += 1;
         }
 
         info!(
-            "✅ Transcription task completed - all {} chunks processed, ready for model unload",
+            "✅ Transcription task completed - all {} turns processed, ready for model unload",
             processed
         );
     })
 }
 
-/// Transcribe, filter, diarize, and emit a single (sub-)chunk.
-async fn process_chunk(
+/// Transcribe, filter, diarize, and emit what one speaker said. Returns
+/// whether it was kept.
+async fn process_part(
     engine: &TranscriptionEngine,
-    item: PendingChunk,
+    part: Part,
     sink: &dyn crate::events::EventSink,
     echo_dedup: &mut EchoDedup,
-    corrector: Option<&crate::glossary::correction::Corrector>,
+    corrector: Option<&Corrector>,
     language: &str,
-) {
-    let PendingChunk { chunk, embedding } = item;
+) -> bool {
+    let Part { speech, embedding, text } = part;
+    let chunk_source = speech.source;
+    let chunk_duration = speech.samples.len() as f64 / SAMPLE_RATE;
 
-    // Reduce logging in the hot path: only log every 10th chunk.
-    let should_log_this_chunk = chunk.chunk_id % 10 == 0;
-    if should_log_this_chunk {
-        info!(
-            "👷 Processing chunk {} with {} samples",
-            chunk.chunk_id,
-            chunk.data.len()
-        );
-    }
-
-    if !engine.is_model_loaded().await {
-        warn!("⚠️ Model unloaded, skipping chunk {}", chunk.chunk_id);
-        return;
-    }
-
-    let chunk_timestamp = chunk.timestamp;
-    let chunk_duration = chunk.data.len() as f64 / chunk.sample_rate as f64;
-    // Capture source identity before chunk is moved into the transcription call.
-    let chunk_source = chunk.device_type;
-    // Samples for the diarizer to embed after transcription completes — only
-    // needed when the turn-splitter didn't already hand us an embedding for
-    // exactly these samples. Routed for *both* mic and system sources: in
-    // any setup where the user is on speakers (instead of headphones), the
-    // mic captures everyone in the room, and an asymmetric "mic = Me always"
-    // placeholder would mis-attribute them all to the local user.
-    //
-    // The "Me" fallback in `default_speaker_for_source` still applies for
-    // users who haven't downloaded the speaker model (no diarizer loaded).
-    let diarization_samples =
-        if embedding.is_none() && crate::speaker_diarization::current_diarizer().is_some() {
-            Some(chunk.data.clone())
-        } else {
-            None
-        };
-
-    let (transcript, confidence_opt, is_partial) =
-        match transcribe_chunk_with_provider(engine, chunk, sink, language).await {
-            Ok(result) => result,
-            Err(e) => {
-                match e {
-                    TranscriptionError::AudioTooShort { .. } => {
-                        // Expected for very short chunks; skip silently.
-                        info!("{}", e);
-                    }
-                    TranscriptionError::ModelNotLoaded => {
-                        warn!("Model unloaded during transcription");
-                    }
-                    _ => {
-                        warn!("Transcription failed: {}", e);
-                        let _ = sink.emit_event("transcription-warning", &e.to_string());
-                    }
-                }
-                return;
+    let transcript = match text {
+        Some(text) => text,
+        None => match transcribe(engine, &speech, sink, language).await {
+            Ok(text) => text,
+            Err(TranscriptionError::ModelNotLoaded) => {
+                warn!("Model unloaded during transcription");
+                return false;
             }
-        };
-
+            Err(e) => {
+                warn!("Transcription failed: {}", e);
+                let _ = sink.emit_event("transcription-warning", &e.to_string());
+                return false;
+            }
+        },
+    };
     let transcript = match corrector {
         Some(c) => c.correct(&transcript),
         None => transcript,
     };
-
-    // Provider-aware confidence threshold
-    let confidence_threshold = match engine {
-        TranscriptionEngine::Whisper(_) => 0.3,
-    };
-    let confidence_str = match confidence_opt {
-        Some(c) => format!("{:.2}", c),
-        None => "N/A".to_string(),
-    };
-
-    // Check confidence threshold (or accept if no confidence provided)
-    let meets_threshold = confidence_opt.map_or(true, |c| c >= confidence_threshold);
+    if transcript.trim().is_empty() {
+        return false;
+    }
 
     // Whisper's classic hallucinations on marginal audio: stock phrases and
-    // bracketed sound markers with mediocre decoder confidence.
-    let hallucinated = is_likely_hallucination(&transcript, confidence_opt.unwrap_or(1.0));
-    if hallucinated {
-        info!(
-            "Dropping likely hallucination: '{}' (confidence: {})",
-            transcript, confidence_str
-        );
+    // bracketed sound markers.
+    if is_likely_hallucination(&transcript, 1.0) {
+        info!("Dropping likely hallucination: '{}'", transcript);
+        return false;
     }
 
     // Recording-relative timestamps, shared by the echo-dedup check and the
     // emitted TranscriptUpdate.
-    let audio_start_time = chunk_timestamp;
-    let audio_end_time = chunk_timestamp + chunk_duration;
+    let audio_start_time = speech.start;
+    let audio_end_time = speech.start + chunk_duration;
 
-    // Cross-source echo suppression: only worth running for segments that
-    // would otherwise be accepted — everything else is already headed for
-    // the drop path, so skip the wasted check and don't pollute the dedup
-    // buffer with it.
-    let is_echo = !transcript.trim().is_empty()
-        && meets_threshold
-        && !hallucinated
-        && echo_dedup.check(chunk_source, &transcript, audio_start_time, audio_end_time)
-            == EchoDecision::DropAsMicEcho;
-
-    if transcript.trim().is_empty() || !meets_threshold || hallucinated || is_echo {
-        // Echo drops are already logged inside echo_dedup.check().
-        if !is_echo && !transcript.trim().is_empty() && should_log_this_chunk {
-            if let Some(c) = confidence_opt {
-                info!(
-                    "Low-confidence transcription (confidence: {:.2}), skipping",
-                    c
-                );
-            }
-        }
-        return;
+    // Cross-source echo suppression. Drops are logged inside the check.
+    if echo_dedup.check(chunk_source, &transcript, audio_start_time, audio_end_time)
+        == EchoDecision::DropAsMicEcho
+    {
+        return false;
     }
 
-    info!(
-        "✅ Transcribed: {} (confidence: {}, partial: {})",
-        transcript, confidence_str, is_partial
-    );
+    info!("✅ Transcribed: {}", transcript);
 
     // Emit speech-detected once per session for frontend UX.
     if !SPEECH_DETECTED_EMITTED.swap(true, Ordering::SeqCst) {
@@ -414,26 +305,24 @@ async fn process_chunk(
 
     let sequence_id = SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst);
 
-    // Diarize: either replay the turn-splitter's precomputed embedding or
-    // embed the snapshot. The result is a stored profile name (embedding
-    // matched a saved voice profile above threshold) or "Speaker N" from
-    // in-session clustering. When no diarizer is loaded, fall back to the
-    // source placeholder ("Me" for mic, "Speaker" for system).
+    // Diarize both mic and system sources, with the embedding of the turn split
+    // when there is one: in any setup where the user is on speakers (instead
+    // of headphones), the mic captures everyone in the room, and an asymmetric
+    // "mic = Me always" placeholder would mis-attribute them all to the local
+    // user. The result is a stored profile name (embedding matched a saved
+    // voice profile above threshold) or "Speaker N" from in-session clustering.
+    // When no diarizer is loaded, fall back to the source placeholder ("Me"
+    // for mic, "Speaker" for system).
     //
     // The local user reads as "Me" here too, without a branch: if they've
     // enrolled their voice in settings, their profile is named "Me" and
     // matches like any other stored speaker. See
     // `speaker_diarization::enrollment`.
     let (source_tag, default_speaker) = default_speaker_for_source(chunk_source);
-    let diarization_result = match (
-        crate::speaker_diarization::current_diarizer(),
-        embedding.is_some() || diarization_samples.is_some(),
-    ) {
-        (Some(diarizer), true) => {
+    let diarization_result = match crate::speaker_diarization::current_diarizer() {
+        Some(diarizer) => {
             // Speaker embedding is CPU-bound ONNX inference; run it off the
-            // async runtime so it can't stall other tasks (same reasoning
-            // as whisper inference).
-            let samples = diarization_samples.unwrap_or_default();
+            // async runtime so it can't stall other tasks.
             let source = match chunk_source {
                 DeviceType::Microphone => crate::speaker_diarization::SegmentSource::Microphone,
                 DeviceType::System => crate::speaker_diarization::SegmentSource::System,
@@ -442,7 +331,7 @@ async fn process_chunk(
             tokio::task::spawn_blocking(move || {
                 diarizer.process_from_source(
                     sequence_id,
-                    &samples,
+                    &speech.samples,
                     embedding,
                     source,
                     duration_secs,
@@ -453,12 +342,12 @@ async fn process_chunk(
             .and_then(|res| match res {
                 Ok(result) => Some(result),
                 Err(e) => {
-                    log::debug!("Diarization fallback for chunk {}: {}", sequence_id, e);
+                    log::debug!("Diarization fallback for line {}: {}", sequence_id, e);
                     None
                 }
             })
         }
-        _ => None,
+        None => None,
     };
     let diarized = diarization_result.is_some();
     let (speaker_label, voice_profile_id) = match diarization_result {
@@ -481,10 +370,11 @@ async fn process_chunk(
         text: transcript,
         timestamp: format_current_timestamp(), // Wall-clock for reference
         source: source_tag.to_string(),
+        utterance_id: speech.utterance_id,
         sequence_id,
-        chunk_start_time: chunk_timestamp, // Legacy compatibility
-        is_partial,
-        confidence: confidence_opt,
+        chunk_start_time: audio_start_time, // Legacy compatibility
+        is_partial: false,
+        confidence: None,
         audio_start_time,
         audio_end_time,
         duration: chunk_duration,
@@ -502,6 +392,7 @@ async fn process_chunk(
     if let Err(e) = sink.emit_event("transcript-update", &update) {
         error!("Failed to emit transcript update: {}", e);
     }
+    true
 }
 
 /// Stock phrases whisper reliably hallucinates on marginal/near-silent
@@ -557,105 +448,32 @@ pub fn is_likely_hallucination(text: &str, confidence: f32) -> bool {
     STOCK_PHRASES.contains(&normalized.as_str())
 }
 
-/// Transcribe audio chunk using the configured engine.
-/// Returns: (text, confidence Option, is_partial)
-async fn transcribe_chunk_with_provider(
+async fn transcribe(
     engine: &TranscriptionEngine,
-    chunk: AudioChunk,
+    speech: &SpeechTurn,
     sink: &dyn crate::events::EventSink,
     language: &str,
-) -> std::result::Result<(String, Option<f32>, bool), TranscriptionError> {
-    // Convert to 16kHz mono for transcription
-    let transcription_data = if chunk.sample_rate != 16000 {
-        crate::audio::audio_processing::resample_audio(&chunk.data, chunk.sample_rate, 16000)
-            .map_err(|e| {
-                TranscriptionError::EngineFailed(format!(
-                    "Resampling chunk {} from {}Hz to 16000Hz failed: {}",
-                    chunk.chunk_id, chunk.sample_rate, e
-                ))
-            })?
-    } else {
-        chunk.data
-    };
-
-    // Skip VAD processing here since the pipeline already extracted speech using VAD
-    let speech_samples = transcription_data;
-
-    // Check for empty samples - improved error handling
-    if speech_samples.is_empty() {
-        warn!(
-            "Audio chunk {} is empty, skipping transcription",
-            chunk.chunk_id
-        );
-        return Err(TranscriptionError::AudioTooShort {
-            samples: 0,
-            minimum: 1600, // 100ms at 16kHz
-        });
+) -> std::result::Result<String, TranscriptionError> {
+    if !engine.is_model_loaded().await {
+        return Err(TranscriptionError::ModelNotLoaded);
     }
-
-    // Calculate energy for logging + the system-audio silence gate below.
-    let energy: f32 =
-        speech_samples.iter().map(|&x| x * x).sum::<f32>() / speech_samples.len() as f32;
-    info!(
-        "Processing speech audio chunk {} with {} samples (energy: {:.6})",
-        chunk.chunk_id,
-        speech_samples.len(),
-        energy
-    );
-
-    // Drop near-silent system-audio chunks. When nothing is actually playing
-    // through the speakers, the system loopback still picks up faint mic
-    // bleed (typically ~0.0001 RMS² range). VAD sees enough variation to
-    // call it speech; Whisper hallucinates words from the near-silence.
-    // Real system audio (a remote participant on a call) lands ~10-100x
-    // higher in energy than this floor.
-    if chunk.device_type == DeviceType::System && energy < SYSTEM_AUDIO_SILENCE_THRESHOLD {
-        info!(
-            "Dropping near-silent system audio chunk {} (energy {:.6} < threshold {:.6})",
-            chunk.chunk_id, energy, SYSTEM_AUDIO_SILENCE_THRESHOLD
-        );
-        // Return empty text; downstream callers already treat empty as "no
-        // segment to emit", same path as Whisper returning "".
-        return Ok((String::new(), Some(1.0), false));
-    }
-
-    // Transcribe using the appropriate engine (with improved error handling)
-    match engine {
-        TranscriptionEngine::Whisper(whisper_engine) => {
-            match whisper_engine.transcribe(&speech_samples, Some(language.to_owned()), false).await {
-                Ok(text) => Ok((text, None, false)),
-                Err(e) => {
-                    error!(
-                        "T3 Code transcription failed for chunk {}: {}",
-                        chunk.chunk_id, e
-                    );
-
-                    // A missing model (batch job swapped it, or shutdown
-                    // unloaded it) is the quiet-skip case the caller handles
-                    // as `ModelNotLoaded`; anything else is a real engine
-                    // failure worth a toast.
-                    let transcription_error = if e.to_string().contains("No model loaded") {
-                        TranscriptionError::ModelNotLoaded
-                    } else {
-                        TranscriptionError::EngineFailed(e.to_string())
-                    };
-                    if matches!(transcription_error, TranscriptionError::ModelNotLoaded) {
-                        return Err(transcription_error);
-                    }
-                    let _ = sink.emit_event(
-                        "transcription-error",
-                        &serde_json::json!({
-                            "error": transcription_error.to_string(),
-                            "userMessage": format!("Transcription failed: {}", transcription_error),
-                            "actionable": false
-                        }),
-                    );
-
-                    Err(transcription_error)
-                }
-            }
-        }
-    }
+    let TranscriptionEngine::Whisper(whisper_engine) = engine;
+    whisper_engine
+        .transcribe(&speech.samples, Some(language.to_owned()), false)
+        .await
+        .map_err(|e| {
+            error!("Turn {} could not be transcribed: {}", speech.utterance_id, e);
+            let error = TranscriptionError::EngineFailed(e.to_string());
+            let _ = sink.emit_event(
+                "transcription-error",
+                &serde_json::json!({
+                    "error": error.to_string(),
+                    "userMessage": format!("Transcription failed: {}", error),
+                    "actionable": false
+                }),
+            );
+            error
+        })
 }
 
 /// Format the current wall-clock time in the user's local timezone

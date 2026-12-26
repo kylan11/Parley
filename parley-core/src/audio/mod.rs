@@ -21,6 +21,8 @@ pub mod meeting_detect;
 // Recording system
 pub mod hardware_detector;
 pub mod incremental_saver;
+pub mod live_feed;
+pub mod live_voice;
 pub mod pipeline;
 pub mod audio_retention;
 pub mod recording_manager;
@@ -32,6 +34,7 @@ pub mod recording_state;
 pub mod simple_level_monitor;
 mod speech_pieces;
 pub mod stream;
+mod turns;
 
 // Batched SQLite writer for live-recording transcript segments (issue #57
 // slice 2). The crash-recovery commands (`list_interrupted_meetings`,

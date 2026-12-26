@@ -1,14 +1,14 @@
 # Linux meeting recorder
 
-The [personal branch](https://github.com/kylan11/Parley/tree/personal) builds on [Parley v0.6.1](https://github.com/Hankanman/Parley/tree/v0.6.1). Live transcription requires T3 Code running on the same machine. Recording works independently of the summary provider and any downstream review service. For the standard speech engine, use [upstream Parley](https://github.com/Hankanman/Parley/releases).
+The [personal branch](https://github.com/kylan11/Parley/tree/personal) builds on [Parley v0.6.1](https://github.com/Hankanman/Parley/tree/v0.6.1). Transcription uses the local T3 Code app by default. Recording works independently of the summary provider and any downstream review service. For the standard speech engine, use [upstream Parley](https://github.com/Hankanman/Parley/releases).
 
 ## Install from a release
 
-Use the [Linux archive](https://github.com/kylan11/Parley/releases/tag/v0.6.1-10) on x86-64. The desktop needs PipeWire, a working tray, notification actions, Vulkan, FUSE 3 and the usual X11 libraries. The helper uses system Python and FFmpeg. On a machine with managed packages, upgrade the recorder and helper together through the package manager. For a manual install, run these commands in an empty directory.
+Use the [Linux archive](https://github.com/kylan11/Parley/releases/tag/v0.6.1-11) on x86-64. The desktop needs PipeWire, a working tray, notification actions, Vulkan, FUSE 3 and the usual X11 libraries. The helper uses system Python and FFmpeg. On a machine with managed packages, upgrade the recorder and helper together through the package manager. For a manual install, run these commands in an empty directory.
 
 ```sh
 set -eu
-tag=v0.6.1-10
+tag=v0.6.1-11
 base=https://github.com/kylan11/Parley/releases/download/$tag
 file=parley-meetings-${tag#v}-x86_64.tar.gz
 curl -fLO "$base/$file"
@@ -27,9 +27,15 @@ Run `parley-meetings` and choose a microphone and system output. To use local ca
 
 ## Live and final transcripts
 
-The live transcript cuts speech at every short pause, which costs accuracy. When a call ends, Parley transcribes the recording again with the same T3 model, in pieces of up to 25 seconds and with the microphone and system audio kept apart. The result replaces the live transcript before the automatic summary runs. T3 Code takes one request at a time, so dictation can be briefly busy during this pass.
+The standalone package uses T3 Code locally. An installation with a separate Codex Voice helper can set `PARLEY_LIVE_VOICE` to its absolute executable path before starting Parley. **The helper receives microphone and system audio throughout recording and sends it to OpenAI through Codex**, even with the recording view closed and no assistant running. Use it only when permitted. Check the service environment as well as your shell. Restart without this variable to return to local speech.
 
-With **Keep call audio** off, the recording exists only for this pass. Parley deletes it once the final transcript is saved. If the pass fails, the live transcript stays and so does the audio. Retry with **Retranscribe audio** within 7 days, after which Parley deletes the audio anyway. The marker is `temporary_audio` in the meeting's `metadata.json`. Imports and recordings made with the setting on are never deleted.
+With Voice configured, Parley saves the live captions, refines speaker labels and summarizes the saved transcript. T3 Code handles missing speech, disconnections, imports and manual retranscription. With **Keep call audio** off there is no saved recording for a retry.
+
+The helper is separate from the archive. Parley passes the language as the first argument and writes newline-delimited JSON to stdin. Each line contains a `source` (`mic` or `system`) and `audio` (base64 mono 16 kHz signed 16-bit little-endian PCM). On stdout the helper prefixes each JSON line with `PARLEY ` and sends `source`, `event` (`ready`, `delta`, `done` or `error`) and `text`. Deltas append to the current text. Parley sends `{"stop":true}` at the end. The helper must also close both sessions on EOF.
+
+A local reader can create `$XDG_RUNTIME_DIR/parley` with mode `0700` to receive text. Parley appends timestamped recording events, provisional text and final segments to `live.ndjson` in that directory. It removes the file at the end of the recording or on the next launch after a crash. Check where the reader sends the text before enabling it.
+
+With local transcription, Parley transcribes the audio again after the call before the summary runs. With **Keep call audio** off, the recording exists only for this pass. Parley deletes it once the final transcript is saved. If the pass fails, the live transcript stays and so does the audio. Retry with **Retranscribe audio** within 7 days, after which Parley deletes the temporary audio. The marker is `temporary_audio` in the meeting's `metadata.json`. Imports and recordings made with the setting on are retained.
 
 ## Read the extraction result
 
@@ -72,7 +78,7 @@ For distribution, collect notices for the bundled dependencies in `THIRD-PARTY-N
 ```sh
 set -eu
 version=$(./scripts/version.sh)
-file="parley-meetings-$version-10-x86_64.tar.gz"
+file="parley-meetings-$version-11-x86_64.tar.gz"
 tar --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" \
   -czf "$file" "Parley-$version-x86_64.AppImage" LICENSE.md THIRD-PARTY-NOTICES.txt \
   -C scripts t3-transcribe -C ../parley-gpui/packaging/linux parley.desktop icon.png

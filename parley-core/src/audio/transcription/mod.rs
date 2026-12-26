@@ -19,7 +19,10 @@ pub use engine::{
     get_or_init_transcription_engine, get_or_init_whisper, validate_transcription_model_ready,
     TranscriptionEngine,
 };
-pub use partial_worker::{start_partial_decode_task, take_partial_task_handle};
+pub(crate) use partial_worker::set_talking;
+pub use partial_worker::{
+    set_page_open, start_partial_decode_task, take_partial_task_handle, Previews,
+};
 pub use queue::{queue_depth, reset_queue_depth, spawn_counting_forwarder};
 pub use worker::{
     reset_speech_detected_flag, start_transcription_task, TranscriptUpdate, TranscriptionError,

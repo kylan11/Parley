@@ -23,15 +23,19 @@ pub struct AudioChunk {
     pub device_type: DeviceType,
 }
 
-/// A snapshot of an in-progress (not-yet-finalized) utterance, sent from the
-/// pipeline to the partial-decode task for streaming preview transcription.
-/// Samples are 16 kHz mono. `utterance_id` is monotonic per source and lets
-/// the decoder reset its stabilization state at utterance boundaries.
+/// One side talking until a real pause or a reply, as 16 kHz mono. While it
+/// lasts, the same `utterance_id` comes again with more samples.
 #[derive(Debug, Clone)]
-pub struct PartialAudioChunk {
+pub struct SpeechTurn {
     pub samples: Vec<f32>,
+    /// Seconds from the start of the recording.
+    pub start: f64,
     pub source: DeviceType,
+    /// Counts the turns of each source.
     pub utterance_id: u64,
+    /// Sample offsets where speech goes on after a short pause.
+    pub pauses: Vec<usize>,
+    pub caption: Option<super::live_voice::Caption>,
 }
 
 /// Processed audio chunk (post-VAD) for recording

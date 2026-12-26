@@ -112,7 +112,7 @@ pub fn page(view: &Entity<SettingsView>, cx: &mut Context<SettingsView>) -> Sett
                 )
                 .default_value(true),
             )
-            .description("When off, audio is deleted once the final transcript is saved, or after 7 days if that fails.")
+            .description(if parley_core::audio::live_voice::configured() { "When off, save only the live transcript and meeting notes." } else { "When off, audio is deleted once the final transcript is saved, or after 7 days if that fails." })
             .keywords(["auto-save", "recordings"]),
             SettingItem::new(
                 "Live action items",

@@ -4,7 +4,7 @@
 // (issue #26: the transcription queue was unbounded with zero visibility
 // into how far behind real time Whisper had fallen).
 //
-// `pipeline.rs::dispatch_segments` sends into an `UnboundedSender<AudioChunk>`
+// `pipeline.rs::dispatch_turn` sends into an `UnboundedSender<SpeechTurn>`
 // it already owns (`AudioPipeline::transcription_sender`). To add depth
 // accounting without touching pipeline.rs, `recording_manager.rs::start_recording`
 // hands the pipeline a plain, uninstrumented sender as before, and inserts a
@@ -24,8 +24,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-
-use crate::audio::AudioChunk;
 
 /// Segments enqueued for transcription but not yet picked up by the worker.
 static QUEUE_DEPTH: AtomicUsize = AtomicUsize::new(0);
@@ -77,10 +75,10 @@ pub fn dequeued() {
 /// Spawn the counting forwarder described above. `raw_rx` is the receiver
 /// half handed to the pipeline's sender; the returned receiver is what the
 /// transcription worker should consume instead.
-pub fn spawn_counting_forwarder(
-    mut raw_rx: mpsc::UnboundedReceiver<AudioChunk>,
-) -> mpsc::UnboundedReceiver<AudioChunk> {
-    let (counted_tx, counted_rx) = mpsc::unbounded_channel::<AudioChunk>();
+pub fn spawn_counting_forwarder<T: Send + 'static>(
+    mut raw_rx: mpsc::UnboundedReceiver<T>,
+) -> mpsc::UnboundedReceiver<T> {
+    let (counted_tx, counted_rx) = mpsc::unbounded_channel::<T>();
     // Dropping the JoinHandle detaches the task (tokio's default) — it keeps
     // running until `raw_rx` closes, same as any other fire-and-forget task
     // in this module.
@@ -104,6 +102,7 @@ pub fn spawn_counting_forwarder(
 mod tests {
     use super::*;
     use crate::audio::recording_state::DeviceType;
+    use crate::audio::AudioChunk;
 
     /// `QUEUE_DEPTH` is process-global, so these tests must not interleave:
     /// one test's `reset_queue_depth()` or `dequeued()` would otherwise land

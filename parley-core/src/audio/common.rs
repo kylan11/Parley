@@ -729,7 +729,7 @@ pub(crate) async fn run_batch_transcription(
             continue;
         }
 
-        // T3 Code takes one request at a time. Leave room for a call in progress.
+        // Leave room for a call in progress.
         if LIVE_ENGINE_LEASE.is_live_leased() {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
@@ -800,7 +800,7 @@ pub(crate) async fn run_batch_transcription(
     }
 
     let transcribed_count = all_transcripts.len();
-    info!("T3 Code transcribed {transcribed_count} of {processable_count} segments");
+    info!("Transcribed {transcribed_count} of {processable_count} segments");
 
     if cancel_flag.load(Ordering::SeqCst) {
         return Err(anyhow!("Cancelled"));

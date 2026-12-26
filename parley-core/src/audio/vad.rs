@@ -30,6 +30,7 @@ use rubato::{
 use sherpa_onnx::{SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
 
 use super::recording_state::DeviceType;
+use std::collections::VecDeque;
 
 /// Represents a complete speech segment detected by VAD.
 #[derive(Debug, Clone)]
@@ -55,18 +56,12 @@ pub struct ContinuousVadProcessor {
     processed_samples_16k: u64,
     /// Source tag stamped onto every emitted segment (Mic or System).
     source: DeviceType,
-    /// 16 kHz audio accumulated since the last completed segment — i.e. the
-    /// current in-progress utterance. Used only for streaming partial preview
-    /// decodes; reset whenever a segment finalizes (the authoritative final
-    /// path consumes the completed segment separately). Capped to bound memory
-    /// and partial-decode cost.
-    current_utterance_16k: Vec<f32>,
+    /// The latest 16 kHz audio, to cut a whole turn out of (see `turns`).
+    recent_16k: VecDeque<f32>,
 }
 
-/// Cap on the in-progress partial buffer (~30 s at 16 kHz). Matches the VAD's
-/// own max_speech_duration so a single utterance can't grow the partial buffer
-/// unboundedly if silence never arrives.
-const MAX_PARTIAL_SAMPLES: usize = 30 * 16_000;
+/// Mic audio waits for the overlapping system turn before echo detection.
+const RECENT_SAMPLES: usize = 120 * 16_000;
 
 const VAD_SAMPLE_RATE: i32 = 16_000;
 
@@ -98,6 +93,13 @@ impl ContinuousVadProcessor {
         // embedded as one label) and Whisper accuracy. Over-cutting is cheap:
         // extra pieces of one speaker just re-cluster to the same "Speaker N".
         Self::new_configured(input_sample_rate, redemption_time_ms, source, 12.0, 18.0)
+    }
+
+    /// A processor for one side of a call. It cuts at every short pause and
+    /// after about 4 s without one, so the text keeps up. `turns` joins the
+    /// segments again.
+    pub fn new_live(input_sample_rate: u32, source: DeviceType) -> Result<Self> {
+        Self::new_configured(input_sample_rate, 250, source, 4.0, 10.0)
     }
 
     /// A processor tuned for long, single-speaker capture (voice enrollment)
@@ -179,20 +181,27 @@ impl ContinuousVadProcessor {
             downsampler,
             processed_samples_16k: 0,
             source,
-            current_utterance_16k: Vec::new(),
+            recent_16k: VecDeque::new(),
         })
     }
 
-    /// Whether sherpa currently considers speech to be active (inside an
-    /// in-progress utterance). Used to gate streaming partial decodes.
+    /// Whether sherpa currently considers speech to be active.
     pub fn is_speech_active(&self) -> bool {
         self.detector.detected()
     }
 
-    /// 16 kHz mono samples of the current in-progress utterance (audio since
-    /// the last finalized segment). Empty between utterances.
-    pub fn partial_samples(&self) -> &[f32] {
-        &self.current_utterance_16k
+    /// How much audio has been processed.
+    pub fn position_ms(&self) -> f64 {
+        self.processed_samples_16k as f64 / 16.0
+    }
+
+    /// 16 kHz audio between two recent positions.
+    pub fn recent_audio(&self, start_ms: f64, end_ms: f64) -> Vec<f32> {
+        let first = self.processed_samples_16k - self.recent_16k.len() as u64;
+        let at = |ms: f64| {
+            ((((ms * 16.0).round()) as u64).saturating_sub(first) as usize).min(self.recent_16k.len())
+        };
+        self.recent_16k.range(at(start_ms)..at(end_ms)).copied().collect()
     }
 
     /// Process incoming audio samples and return any complete speech segments.
@@ -205,14 +214,7 @@ impl ContinuousVadProcessor {
 
         self.feed_16k(resampled.as_ref());
 
-        let segments = self.drain_segments();
-        // A finalized segment ends the current utterance — the authoritative
-        // final path takes over from here, so clear the partial accumulator
-        // and let the next utterance start fresh.
-        if !segments.is_empty() {
-            self.current_utterance_16k.clear();
-        }
-        Ok(segments)
+        Ok(self.drain_segments())
     }
 
     /// Flush any remaining buffered audio and return final speech segments.
@@ -234,7 +236,7 @@ impl ContinuousVadProcessor {
         Ok(self.drain_segments())
     }
 
-    /// Hand 16 kHz samples to sherpa and to the partial-preview accumulator.
+    /// Hand 16 kHz samples to sherpa and keep the latest ones.
     fn feed_16k(&mut self, samples_16k: &[f32]) {
         if samples_16k.is_empty() {
             return;
@@ -251,11 +253,9 @@ impl ContinuousVadProcessor {
         }
         self.processed_samples_16k += samples_16k.len() as u64;
 
-        // Accumulate the in-progress utterance for streaming partial decodes,
-        // bounded by MAX_PARTIAL_SAMPLES.
-        if self.current_utterance_16k.len() < MAX_PARTIAL_SAMPLES {
-            self.current_utterance_16k.extend_from_slice(samples_16k);
-        }
+        self.recent_16k.extend(samples_16k);
+        let old = self.recent_16k.len().saturating_sub(RECENT_SAMPLES);
+        self.recent_16k.drain(..old);
     }
 
     /// Pop every queued segment from sherpa's detector, converting each to
@@ -603,6 +603,18 @@ mod downsampler_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_the_start_of_an_overlapping_mic_turn() {
+        use super::super::turns::Turns;
+        let mut turns = Turns::default();
+        turns.add(DeviceType::Microphone, 0.0, 24_000.0);
+        turns.add(DeviceType::System, 21_000.0, 45_000.0);
+        let now = 47_100.0;
+        let ended = turns.take_ended(now);
+        assert_eq!(ended[1].source, DeviceType::Microphone);
+        assert!(((now - ended[1].start_ms) * 16.0) as usize <= RECENT_SAMPLES);
+    }
 
     fn silero_vad_available() -> bool {
         crate::speaker_diarization::model::silero_vad_path()

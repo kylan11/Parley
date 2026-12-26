@@ -1,36 +1,112 @@
 // audio/transcription/partial_worker.rs
 //
-// Streaming partial-transcription task. Runs ALONGSIDE the authoritative
-// VAD-final transcription worker and is purely additive: it decodes
-// in-progress utterance audio periodically and emits `transcript-partial`
-// preview events, which the frontend renders distinctly and discards once the
-// real (final) transcript for that segment arrives. Nothing here is saved, and
-// the final path is entirely independent — if partial decoding fails or lags,
-// the committed transcript is unaffected.
+// Text for turns that are still open. Each time a turn grows it is transcribed
+// again from its beginning, so earlier words can still change. The finished
+// turn usually holds the same audio, and the final worker reuses that text.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-use log::{debug, info};
+use log::{info, warn};
 use serde::Serialize;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
-use crate::audio::recording_state::{DeviceType, PartialAudioChunk};
-use crate::events::{EventSinkExt, SharedEventSink};
+use crate::audio::live_feed;
+use crate::audio::recording_state::{DeviceType, SpeechTurn};
+use crate::events::{EventSink, EventSinkExt, SharedEventSink};
 
-/// Sliding-window size for partial decoding: only the trailing 6s of an
-/// in-progress utterance is re-decoded on each tick, instead of the whole
-/// (up to 12s) buffer. Redecoding the full buffer every ~1.2s of new audio
-/// is O(n^2) over the utterance's lifetime and, run concurrently with the
-/// final worker on the same Whisper context, can push CPU-only hardware
-/// past real time (issue #26).
-const PARTIAL_WINDOW_SAMPLES: usize = 6 * 16_000;
+/// Shorter speech has too little context. The final text covers it.
+const MIN_SAMPLES: usize = 16_000;
 
-/// Skip a partial decode entirely once the final-path backlog passes this
-/// depth — partials are best-effort preview only, and burning CPU on them
-/// while the authoritative path is already behind makes the backlog worse.
-const SKIP_PARTIAL_QUEUE_DEPTH: usize = 2;
+/// The recording page is showing previews.
+static PAGE_OPEN: AtomicBool = AtomicBool::new(false);
+static MIC_TALKING: AtomicBool = AtomicBool::new(false);
+static SYSTEM_TALKING: AtomicBool = AtomicBool::new(false);
+
+/// Tell whether the recording page is on screen. Without a reader no previews
+/// are requested.
+pub fn set_page_open(open: bool) {
+    PAGE_OPEN.store(open, Ordering::Relaxed);
+}
+
+fn talking(source: DeviceType) -> &'static AtomicBool {
+    match source {
+        DeviceType::Microphone => &MIC_TALKING,
+        DeviceType::System => &SYSTEM_TALKING,
+    }
+}
+
+pub(crate) fn set_talking(source: DeviceType, now: bool) {
+    talking(source).store(now, Ordering::Relaxed);
+}
+
+/// A program following the call only reads previews of the other side.
+fn wanted(source: DeviceType) -> bool {
+    PAGE_OPEN.load(Ordering::Relaxed)
+        || (source == DeviceType::System && live_feed::is_followed())
+}
+
+/// The previews shown so far, shared with the final worker.
+#[derive(Default)]
+pub struct Previews(Mutex<Shown>);
+
+#[derive(Default)]
+struct Shown {
+    /// Transcribed samples and text of each open turn.
+    texts: HashMap<(DeviceType, u64), (usize, String)>,
+    finished: HashMap<DeviceType, u64>,
+}
+
+impl Previews {
+    /// Close a turn: no more previews of it are shown. Returns its text if all
+    /// of the turn was already transcribed.
+    pub fn finish(&self, turn: &SpeechTurn) -> Option<String> {
+        let mut shown = self.0.lock().unwrap();
+        shown.finished.insert(turn.source, turn.utterance_id);
+        shown
+            .texts
+            .remove(&(turn.source, turn.utterance_id))
+            .filter(|(samples, _)| *samples == turn.samples.len())
+            .map(|(_, text)| text)
+    }
+
+    /// Show a preview unless a newer text for its turn is already there.
+    fn show(&self, turn: &SpeechTurn, text: String, emit: impl FnOnce()) {
+        let mut shown = self.0.lock().unwrap();
+        let key = (turn.source, turn.utterance_id);
+        let late = shown.finished.get(&turn.source).is_some_and(|id| *id >= turn.utterance_id)
+            || shown.texts.get(&key).is_some_and(|(samples, _)| *samples >= turn.samples.len());
+        if !late {
+            emit();
+            shown.texts.insert(key, (turn.samples.len(), text));
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Clone)]
+struct PartialUpdate {
+    /// "mic" | "system"
+    source: &'static str,
+    /// The turn so far. Empty when it turned out to hold no speech.
+    text: String,
+    utterance_id: u64,
+    audio_start_time: f64,
+    /// This side is talking again, so more text follows.
+    speaking: bool,
+}
+
+pub(super) fn emit(sink: &dyn EventSink, source: DeviceType, utterance_id: u64, start: f64, text: &str) {
+    let update = PartialUpdate {
+        source: super::worker::default_speaker_for_source(source).0,
+        text: text.to_owned(),
+        utterance_id,
+        audio_start_time: start,
+        speaking: talking(source).load(Ordering::Relaxed),
+    };
+    let _ = sink.emit_event("transcript-partial", &update);
+}
 
 /// Handle to the currently-running partial-decode task, so the command
 /// layer (which owns recording stop/start sequencing) can await or abort it
@@ -49,129 +125,48 @@ pub fn take_partial_task_handle() -> Option<JoinHandle<()>> {
         .take()
 }
 
-/// Return the last `window` samples of `samples` (or all of them, if
-/// shorter). Used to bound partial-decode work to a fixed-size sliding
-/// window instead of the whole growing utterance buffer.
-fn sliding_window(samples: &[f32], window: usize) -> &[f32] {
-    let len = samples.len();
-    if len <= window {
-        samples
-    } else {
-        &samples[len - window..]
-    }
-}
-
-#[derive(Debug, Serialize, Clone)]
-struct PartialUpdate {
-    /// "mic" | "system"
-    source: String,
-    /// Stabilized preview text (may be empty to clear the current partial).
-    text: String,
-    utterance_id: u64,
-}
-
-/// Per-source LocalAgreement stabilization state.
-#[derive(Default)]
-struct SourceState {
-    /// Utterance the state belongs to; a change resets stabilization.
-    utterance_id: u64,
-    /// Word list of the previous decode hypothesis for this utterance.
-    prev_words: Vec<String>,
-    /// Words committed (agreed by two consecutive hypotheses) so far. Grows
-    /// monotonically within an utterance — the emitted text never shrinks.
-    committed: Vec<String>,
-}
-
-/// Longest common prefix of two word slices.
-fn common_prefix_len(a: &[String], b: &[String]) -> usize {
-    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
-}
-
-fn source_str(source: DeviceType) -> &'static str {
-    match source {
-        DeviceType::Microphone => "mic",
-        DeviceType::System => "system",
-    }
-}
-
-/// Spawn the streaming partial-decode task. It owns the receiver end of the
-/// pipeline's partial channel and emits `transcript-partial` events.
-///
-/// The task's `JoinHandle` is stashed in a module-level slot
-/// (`take_partial_task_handle`) rather than returned, so the command layer
-/// can retrieve it later — e.g. at recording stop — to await or abort it
-/// instead of leaving it fully detached. A fully-detached task could
-/// otherwise emit a late `transcript-partial` after `recording-stopped` has
-/// already fired, re-populating an overlay the frontend believes is done
-/// with.
+/// Spawn the preview task. It ends when the pipeline drops its sender and
+/// leaves what is still open to the final worker.
 pub fn start_partial_decode_task(
     sink: SharedEventSink,
-    mut receiver: mpsc::UnboundedReceiver<PartialAudioChunk>,
+    pool: Option<sqlx::SqlitePool>,
+    mut receiver: mpsc::UnboundedReceiver<SpeechTurn>,
     language: String,
+    previews: Arc<Previews>,
 ) {
     let handle = tokio::spawn(async move {
-        info!("🎬 Streaming partial-decode task started");
-
-        // This task decodes off the same shared Whisper engine as the final
-        // worker (start_transcription_task), independently and concurrently.
-        // Hold the live-transcription lease for its whole lifetime too, so a
-        // batch job can't swap/unload the model mid-decode here either. See
-        // `whisper_engine::lease`.
-        let _live_engine_lease = crate::whisper_engine::LIVE_ENGINE_LEASE.acquire_live();
-
-        let mut states: HashMap<DeviceType, SourceState> = HashMap::new();
-
-        while let Some(mut chunk) = receiver.recv().await {
-            // Latest-wins: if the pipeline queued several snapshots while a
-            // decode was in flight, skip to the newest one PER SOURCE so we
-            // never backlog stale previews. Drain everything immediately
-            // available, keeping the last chunk seen for each source.
-            let mut latest: HashMap<DeviceType, PartialAudioChunk> = HashMap::new();
-            latest.insert(chunk.source, chunk.clone());
-            while let Ok(next) = receiver.try_recv() {
-                chunk = next.clone();
-                latest.insert(next.source, next);
-            }
-            let _ = chunk; // last value already captured in `latest`
-
-            // Best-effort: if the final (authoritative) transcription path
-            // already has a meaningful backlog, skip partial decoding this
-            // tick entirely rather than adding more CPU contention on the
-            // same Whisper context (issue #26).
-            if super::queue::queue_depth() > SKIP_PARTIAL_QUEUE_DEPTH {
-                debug!(
-                    "Skipping partial decode tick: transcription backlog is {} segments",
-                    super::queue::queue_depth()
-                );
-                continue;
-            }
-
-            for (source, chunk) in latest {
-                if let Err(e) =
-                    decode_and_emit(&sink, &mut states, source, chunk, &language).await
-                {
-                    debug!("partial decode skipped for {:?}: {}", source, e);
+        let corrector = super::worker::live_corrector(pool.as_ref()).await;
+        let engine = match super::engine::get_or_init_whisper(pool.as_ref()).await {
+            Ok(engine) => engine,
+            Err(e) => return warn!("No previews: {e}"),
+        };
+        let mut requests = JoinSet::new();
+        loop {
+            tokio::select! {
+                turn = receiver.recv() => {
+                    let Some(turn) = turn else { break };
+                    if turn.samples.len() < MIN_SAMPLES || !wanted(turn.source) {
+                        continue;
+                    }
+                    let (engine, language) = (engine.clone(), language.clone());
+                    requests.spawn(async move {
+                        let text = engine.transcribe(&turn.samples, Some(language), true).await;
+                        (turn, text)
+                    });
+                }
+                Some(Ok((turn, text))) = requests.join_next() => {
+                    let text = text.unwrap_or_default();
+                    if text.is_empty() || super::worker::is_likely_hallucination(&text, 1.0) {
+                        continue;
+                    }
+                    let shown = corrector.as_ref().map_or(text.clone(), |c| c.correct(&text));
+                    previews.show(&turn, text, || {
+                        emit(&sink, turn.source, turn.utterance_id, turn.start, &shown);
+                    });
                 }
             }
         }
-
-        // Channel closed: the pipeline dropped its partial sender (recording
-        // stopped). Emit an explicit empty-text update for every source that
-        // still had a non-empty preview showing, so the frontend's "empty
-        // text clears" contract is actually exercised instead of leaving a
-        // stale overlay up until the next recording overwrites it.
-        for (source, state) in states {
-            if !state.committed.is_empty() {
-                let update = PartialUpdate {
-                    source: source_str(source).to_string(),
-                    text: String::new(),
-                    utterance_id: state.utterance_id,
-                };
-                let _ = sink.emit_event("transcript-partial", &update);
-            }
-        }
-
-        info!("🎬 Streaming partial-decode task exiting");
+        info!("🎬 Preview task finished");
     });
 
     // Stash the handle so the command layer can retrieve it later (e.g. at
@@ -183,131 +178,49 @@ pub fn start_partial_decode_task(
     *PARTIAL_TASK.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
 }
 
-async fn decode_and_emit(
-    sink: &SharedEventSink,
-    states: &mut HashMap<DeviceType, SourceState>,
-    source: DeviceType,
-    chunk: PartialAudioChunk,
-    language: &str,
-) -> Result<(), String> {
-    // Grab the shared whisper engine (same instance the final worker uses).
-    let engine = {
-        let guard = crate::whisper_engine::models::WHISPER_ENGINE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().cloned()
-    };
-    let Some(engine) = engine else {
-        return Err("engine not loaded".into());
-    };
-    if !engine.is_model_loaded().await {
-        return Err("model not loaded".into());
-    }
-
-    // Only re-decode the trailing PARTIAL_WINDOW_SAMPLES of the utterance
-    // (issue #26) instead of the whole up-to-12s buffer the pipeline hands
-    // us in `chunk.samples` — decoding the full buffer on every ~1.2s tick
-    // is O(n^2) over an utterance's lifetime.
-    //
-    let windowed: Vec<f32> = sliding_window(&chunk.samples, PARTIAL_WINDOW_SAMPLES).to_vec();
-    let text = engine
-        .transcribe(&windowed, Some(language.to_owned()), true)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let state = states.entry(source).or_default();
-    if state.utterance_id != chunk.utterance_id {
-        // New utterance — reset stabilization.
-        *state = SourceState {
-            utterance_id: chunk.utterance_id,
-            prev_words: Vec::new(),
-            committed: Vec::new(),
-        };
-    }
-
-    let cur_words: Vec<String> = text.split_whitespace().map(|s| s.to_string()).collect();
-
-    // LocalAgreement-2: commit the prefix agreed by the last two hypotheses.
-    // The committed prefix only ever grows, so the preview never flickers
-    // backward; the still-unstable tail is withheld until the next decode
-    // confirms it (the classic stability-vs-latency tradeoff).
-    let agreed = common_prefix_len(&state.prev_words, &cur_words);
-    if agreed > state.committed.len() {
-        state.committed = cur_words[..agreed].to_vec();
-    }
-    state.prev_words = cur_words;
-
-    if state.committed.is_empty() {
-        return Ok(()); // nothing stable to show yet
-    }
-
-    let update = PartialUpdate {
-        source: source_str(source).to_string(),
-        text: state.committed.join(" "),
-        utterance_id: chunk.utterance_id,
-    };
-    let _ = sink.emit_event("transcript-partial", &update);
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{common_prefix_len, sliding_window};
+    use super::*;
 
-    fn words(s: &str) -> Vec<String> {
-        s.split_whitespace().map(|w| w.to_string()).collect()
+    fn turn(utterance_id: u64, samples: usize) -> SpeechTurn {
+        SpeechTurn {
+            samples: vec![0.0; samples],
+            start: 0.0,
+            source: DeviceType::System,
+            utterance_id,
+            pauses: Vec::new(),
+            caption: None,
+        }
+    }
+
+    fn shown(previews: &Previews, turn: &SpeechTurn, text: &str) -> bool {
+        let mut shown = false;
+        previews.show(turn, text.to_owned(), || shown = true);
+        shown
     }
 
     #[test]
-    fn sliding_window_passes_short_buffers_through() {
-        let samples = vec![1.0_f32, 2.0, 3.0];
-        assert_eq!(sliding_window(&samples, 10), &samples[..]);
-        assert_eq!(sliding_window(&samples, 3), &samples[..]);
+    fn an_older_answer_never_replaces_a_newer_one() {
+        let previews = Previews::default();
+        assert!(shown(&previews, &turn(1, 200), "one two"));
+        assert!(!shown(&previews, &turn(1, 100), "one"));
+        assert!(shown(&previews, &turn(1, 300), "one two three"));
     }
 
     #[test]
-    fn sliding_window_trims_to_the_tail() {
-        let samples: Vec<f32> = (0..10).map(|i| i as f32).collect();
-        assert_eq!(sliding_window(&samples, 4), &[6.0, 7.0, 8.0, 9.0]);
+    fn the_final_text_reuses_a_preview_of_the_same_audio() {
+        let previews = Previews::default();
+        shown(&previews, &turn(1, 300), "all of it");
+        shown(&previews, &turn(2, 100), "next turn");
+        assert_eq!(previews.finish(&turn(1, 300)).as_deref(), Some("all of it"));
+        assert_eq!(previews.finish(&turn(2, 250)), None, "the turn went on");
     }
 
     #[test]
-    fn sliding_window_zero_window_yields_empty() {
-        let samples = vec![1.0_f32, 2.0, 3.0];
-        assert_eq!(sliding_window(&samples, 0), &[] as &[f32]);
-    }
-
-    #[test]
-    fn prefix_of_growing_hypotheses() {
-        // Second decode extends the first: agreed prefix is the whole first.
-        assert_eq!(
-            common_prefix_len(
-                &words("let us start the"),
-                &words("let us start the meeting")
-            ),
-            4
-        );
-    }
-
-    #[test]
-    fn prefix_stops_at_first_divergence() {
-        // whisper revised "there" → "their"; only "we think" is agreed.
-        assert_eq!(
-            common_prefix_len(
-                &words("we think there is"),
-                &words("we think their is time")
-            ),
-            2
-        );
-    }
-
-    #[test]
-    fn no_agreement_and_empty() {
-        assert_eq!(
-            common_prefix_len(&words("hello world"), &words("goodbye now")),
-            0
-        );
-        assert_eq!(common_prefix_len(&[], &words("anything")), 0);
-        assert_eq!(common_prefix_len(&words("anything"), &[]), 0);
+    fn a_finished_turn_shows_no_late_preview() {
+        let previews = Previews::default();
+        previews.finish(&turn(1, 300));
+        assert!(!shown(&previews, &turn(1, 300), "late"));
+        assert!(shown(&previews, &turn(2, 100), "next"));
     }
 }

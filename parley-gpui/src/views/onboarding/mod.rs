@@ -498,8 +498,7 @@ impl OnboardingView {
             .text_center()
             .child(Label::new("Welcome to Parley").text_xl().font_semibold())
             .child(Label::new(
-                "A privacy-first meeting assistant that transcribes and summarizes \
-                 entirely on your machine — nothing leaves your computer.",
+                parley_core::whisper_engine::speech_description(),
             ))
             .child(
                 Button::new("onboarding-welcome-next")
@@ -527,8 +526,7 @@ impl OnboardingView {
             .child(Label::new("Setting things up").text_lg().font_semibold())
             .child(Label::new(
                 "Parley will create a local database for your meetings, then download a \
-                 speech-recognition model and a small on-device summarization model. \
-                 Everything stays on this machine.",
+                 small on-device summarization model.",
             ))
             .child(Label::new(status_line).text_sm())
             .child(

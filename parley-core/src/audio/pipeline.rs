@@ -7,8 +7,10 @@ use tokio::task::JoinHandle;
 
 use super::audio_processing::audio_to_mono;
 use super::devices::AudioDevice;
-use super::recording_state::{AudioChunk, DeviceType, RecordingState};
+use super::recording_state::{AudioChunk, DeviceType, RecordingState, SpeechTurn};
+use super::turns::{Turn, Turns};
 use super::vad::ContinuousVadProcessor;
+use super::live_voice::Voice;
 
 /// Per-source bookkeeping for `AudioMixerRingBuffer`.
 ///
@@ -492,9 +494,11 @@ impl AudioCapture {
 /// segments are labeled "Me" automatically; system segments feed the diarization layer.
 pub struct AudioPipeline {
     receiver: mpsc::UnboundedReceiver<AudioChunk>,
-    transcription_sender: mpsc::UnboundedSender<AudioChunk>,
+    transcription_sender: mpsc::UnboundedSender<SpeechTurn>,
     mic_vad_processor: ContinuousVadProcessor,
     system_vad_processor: ContinuousVadProcessor,
+    turns: Turns,
+    voice: Option<Voice>,
     sample_rate: u32,
     chunk_id_counter: u64,
     // Performance optimization: reduce logging frequency
@@ -510,73 +514,15 @@ pub struct AudioPipeline {
     mic_processor: Option<super::mic_processor::MicProcessor>,
     // Sender for the interleaved stereo recording chunks (mic L, system R).
     recording_sender_for_mixed: Option<mpsc::UnboundedSender<AudioChunk>>,
-    // Streaming partials: snapshots of in-progress utterances sent to the
-    // partial-decode task. None when streaming partials are disabled.
-    partial_sender: Option<mpsc::UnboundedSender<super::recording_state::PartialAudioChunk>>,
-    mic_partial: PartialEmitState,
-    system_partial: PartialEmitState,
-}
-
-/// Per-source bookkeeping that throttles streaming-partial emission.
-#[derive(Default)]
-struct PartialEmitState {
-    /// Monotonic utterance counter, bumped on each silence→speech transition.
-    utterance_id: u64,
-    /// Whether speech was active on the previous window (edge detection).
-    was_active: bool,
-    /// Partial-buffer length at the last emitted snapshot, so we only re-emit
-    /// after enough new audio has accumulated.
-    samples_at_last_emit: usize,
-}
-
-// Emit a partial snapshot at most once per ~1.2 s of new speech audio, and
-// only once the utterance has at least ~0.8 s of audio (below that whisper has
-// little to work with and tends to hallucinate).
-const PARTIAL_MIN_SAMPLES: usize = 12_800; // 0.8 s @ 16 kHz
-const PARTIAL_EMIT_INTERVAL_SAMPLES: usize = 19_200; // 1.2 s @ 16 kHz
-
-/// Decide whether a streaming-partial snapshot should be emitted for one
-/// source, using edge detection (silence→speech bumps the utterance id) and
-/// a new-audio interval throttle. Returns `Some(utterance_id)` when a
-/// snapshot should be sent, `None` otherwise.
-///
-/// Deliberately takes only the buffer *length* (not the buffer itself) so
-/// callers can run this cheap check before deciding whether the
-/// (potentially large) partial buffer is worth cloning — see the call site
-/// in [`AudioPipeline::run_vad_for_source`].
-fn partial_emit_decision(
-    state: &mut PartialEmitState,
-    active: bool,
-    partial_len: usize,
-) -> Option<u64> {
-    // Edge: silence → speech starts a new utterance.
-    if active && !state.was_active {
-        state.utterance_id += 1;
-        state.samples_at_last_emit = 0;
-    }
-    // Edge: speech → silence ends the utterance (the final path takes over).
-    if !active && state.was_active {
-        state.samples_at_last_emit = 0;
-    }
-    state.was_active = active;
-
-    if !active || partial_len < PARTIAL_MIN_SAMPLES {
-        return None;
-    }
-
-    let new_since_emit = partial_len.saturating_sub(state.samples_at_last_emit);
-    if new_since_emit < PARTIAL_EMIT_INTERVAL_SAMPLES {
-        return None;
-    }
-    state.samples_at_last_emit = partial_len;
-
-    Some(state.utterance_id)
+    // Streaming partials: open turns sent to the partial-decode task each time
+    // they grow. None when streaming partials are disabled.
+    partial_sender: Option<mpsc::UnboundedSender<SpeechTurn>>,
 }
 
 impl AudioPipeline {
     pub fn new(
         receiver: mpsc::UnboundedReceiver<AudioChunk>,
-        transcription_sender: mpsc::UnboundedSender<AudioChunk>,
+        transcription_sender: mpsc::UnboundedSender<SpeechTurn>,
         target_chunk_duration_ms: u32,
         sample_rate: u32,
         mic_device_name: String,
@@ -591,23 +537,10 @@ impl AudioPipeline {
 
         let _ = (mic_device_name, system_device_name);
 
-        // Redemption time = the trailing-silence gap that ends a segment.
-        // Per-source, because the two streams have different needs:
-        //  - Mic (AEC-cleaned, usually just the local user): a looser 400ms gap
-        //    bridges natural pauses so one person's speech isn't fragmented.
-        //  - System (all the remote participants): a tighter gap so back-to-back
-        //    remote speakers split into separate segments instead of merging
-        //    into one — otherwise the whole turn gets a single speaker label.
-        // Over-splitting is safe (extra pieces re-cluster to the same speaker);
-        // merging two speakers into one segment is the error we're avoiding.
-        let mic_redemption_time = 400;
-        let system_redemption_time = 250;
-
         // Dual VAD: separate processors per source so segments arrive at the
         // transcription stage tagged with origin (Mic vs System).
-        let mic_vad_processor = match ContinuousVadProcessor::new_with_source(
+        let mic_vad_processor = match ContinuousVadProcessor::new_live(
             sample_rate,
-            mic_redemption_time,
             DeviceType::Microphone,
         ) {
             Ok(processor) => {
@@ -620,9 +553,8 @@ impl AudioPipeline {
             }
         };
 
-        let system_vad_processor = match ContinuousVadProcessor::new_with_source(
+        let system_vad_processor = match ContinuousVadProcessor::new_live(
             sample_rate,
-            system_redemption_time,
             DeviceType::System,
         ) {
             Ok(processor) => {
@@ -654,6 +586,8 @@ impl AudioPipeline {
             transcription_sender,
             mic_vad_processor,
             system_vad_processor,
+            turns: Turns::default(),
+            voice: None,
             sample_rate,
             chunk_id_counter: 0,
             // Performance optimization: reduce logging frequency
@@ -664,8 +598,6 @@ impl AudioPipeline {
             mic_processor,
             recording_sender_for_mixed: None, // Will be set by manager
             partial_sender: None,             // Will be set by manager if enabled
-            mic_partial: PartialEmitState::default(),
-            system_partial: PartialEmitState::default(),
         }
     }
 
@@ -758,6 +690,9 @@ impl AudioPipeline {
         // Flush any remaining VAD segments
         self.flush_remaining_audio()?;
 
+        if let Some(voice) = &mut self.voice {
+            voice.stop(&self.transcription_sender).await;
+        }
         info!("VAD-driven audio pipeline ended");
         Ok(())
     }
@@ -784,6 +719,14 @@ impl AudioPipeline {
         // STEP 3: Source-tagged VAD on each stream independently
         self.run_vad_for_source(&mic_window, DeviceType::Microphone);
         self.run_vad_for_source(&sys_window, DeviceType::System);
+        for turn in self.turns.take_ended(self.system_vad_processor.position_ms()) {
+            self.dispatch_turn(turn);
+        }
+
+        if let Some(voice) = &mut self.voice {
+            voice.poll(&self.transcription_sender);
+            self.turns.streaming = voice.connected();
+        }
 
         // STEP 4: Interleave the two sources into a stereo
         // frame for the recording — mic = left, system =
@@ -831,23 +774,24 @@ impl AudioPipeline {
 
         // Flush both VAD processors so any in-flight speech is emitted with its source tag.
         match self.mic_vad_processor.flush() {
-            Ok(final_segments) => self.dispatch_segments(final_segments, "final-mic"),
+            Ok(segments) => self.add_to_turns(segments),
             Err(e) => warn!("Failed to flush mic VAD processor: {}", e),
         }
         match self.system_vad_processor.flush() {
-            Ok(final_segments) => self.dispatch_segments(final_segments, "final-system"),
+            Ok(segments) => self.add_to_turns(segments),
             Err(e) => warn!("Failed to flush system VAD processor: {}", e),
+        }
+        for turn in self.turns.take_all() {
+            self.dispatch_turn(turn);
         }
 
         Ok(())
     }
 
-    /// Run VAD over a single-source window and dispatch any completed segments.
+    /// Run VAD over a single-source window and add its speech to that side's turn.
     fn run_vad_for_source(&mut self, window: &[f32], source: DeviceType) {
-        let processor = match source {
-            DeviceType::Microphone => &mut self.mic_vad_processor,
-            DeviceType::System => &mut self.system_vad_processor,
-        };
+        let processor = self.vad(source);
+        let before = processor.position_ms();
         let segments = match processor.process_audio(window) {
             Ok(segments) => segments,
             Err(e) => {
@@ -855,75 +799,83 @@ impl AudioPipeline {
                 return;
             }
         };
+        let (talking, now) = (processor.is_speech_active(), processor.position_ms());
+        if self.voice.as_ref().is_some_and(Voice::connected) {
+            let frame = self.vad(source).recent_audio(before, now);
+            if let Some(voice) = &mut self.voice {
+                voice.audio(source, &frame, now / 1000.0);
+            }
+        }
+        self.add_to_turns(segments);
+        self.turns.listen(source, talking, now);
+        super::transcription::set_talking(source, talking);
+    }
 
-        // Streaming partial emission (best-effort, never blocks the final path).
-        // Read speech-active + in-progress buffer BEFORE dispatch clears state.
-        //
-        // The throttle decision is evaluated first, using only the buffer's
-        // current *length* — the (potentially large) partial buffer itself is
-        // only cloned once we know a snapshot will actually be emitted.
-        // Previously the buffer was cloned on every ~50ms window while speech
-        // was active and then usually discarded by the throttle below.
-        if self.partial_sender.is_some() {
-            let active = processor.is_speech_active();
-            let partial_len = processor.partial_samples().len();
-            let partial_state = match source {
-                DeviceType::Microphone => &mut self.mic_partial,
-                DeviceType::System => &mut self.system_partial,
-            };
-            if let Some(utterance_id) = partial_emit_decision(partial_state, active, partial_len) {
-                let snapshot = processor.partial_samples().to_vec();
+    fn vad(&mut self, source: DeviceType) -> &mut ContinuousVadProcessor {
+        match source {
+            DeviceType::Microphone => &mut self.mic_vad_processor,
+            DeviceType::System => &mut self.system_vad_processor,
+        }
+    }
+
+    /// Add segments to the turns they continue, and preview each turn so far.
+    fn add_to_turns(&mut self, segments: Vec<super::vad::SpeechSegment>) {
+        for segment in segments {
+            // The loopback can carry a faint copy of the mic. Any other quiet
+            // speech is a participant with a low volume.
+            if segment.source == DeviceType::System
+                && super::transcription::worker::is_faint(&segment.samples)
+                && self.turns.mic_talked(segment.start_timestamp_ms, segment.end_timestamp_ms)
+            {
+                debug!("Ignoring a faint copy of the mic in the system audio");
+                continue;
+            }
+            let turn = self.turns.add(
+                segment.source,
+                segment.start_timestamp_ms,
+                segment.end_timestamp_ms,
+            );
+            if self.partial_sender.is_some() && !self.voice.as_ref().is_some_and(Voice::connected) {
+                let speech = self.speech(turn);
                 if let Some(sender) = &self.partial_sender {
-                    let _ = sender.send(super::recording_state::PartialAudioChunk {
-                        samples: snapshot,
-                        source,
-                        utterance_id,
-                    });
+                    let _ = sender.send(speech);
                 }
             }
         }
-
-        self.dispatch_segments(segments, source_label(source));
     }
 
-    /// Send VAD segments to the transcription channel, preserving source identity
-    /// on each emitted AudioChunk (chunk.device_type carries the speaker source).
-    fn dispatch_segments(&mut self, segments: Vec<super::vad::SpeechSegment>, context: &str) {
-        for segment in segments {
-            let duration_ms = segment.end_timestamp_ms - segment.start_timestamp_ms;
+    /// Send a finished turn to the transcription channel.
+    fn dispatch_turn(&mut self, turn: Turn) {
+        info!(
+            "📤 Sending {} turn {}: {:.1}s with {} pauses",
+            source_label(turn.source),
+            turn.id,
+            (turn.end_ms - turn.start_ms) / 1000.0,
+            turn.resumes_ms.len(),
+        );
+        let speech = self.speech(turn);
+        if let Some(voice) = &mut self.voice {
+            voice.queue(speech);
+            self.chunk_id_counter += 1;
+        } else if let Err(e) = self.transcription_sender.send(speech) {
+            warn!("Failed to send turn: {}", e);
+        } else {
+            self.chunk_id_counter += 1;
+        }
+    }
 
-            // Minimum 50ms at 16kHz — matches Whisper's minimum-input expectation.
-            if segment.samples.len() < 800 {
-                debug!(
-                    "⏭️ Dropping short {} VAD segment: {:.1}ms ({} samples < 800)",
-                    context,
-                    duration_ms,
-                    segment.samples.len()
-                );
-                continue;
-            }
-
-            info!(
-                "📤 Sending {} VAD segment: {:.1}ms, {} samples (source={:?})",
-                context,
-                duration_ms,
-                segment.samples.len(),
-                segment.source,
-            );
-
-            let transcription_chunk = AudioChunk {
-                data: segment.samples,
-                sample_rate: 16000,
-                timestamp: segment.start_timestamp_ms / 1000.0,
-                chunk_id: self.chunk_id_counter,
-                device_type: segment.source,
-            };
-
-            if let Err(e) = self.transcription_sender.send(transcription_chunk) {
-                warn!("Failed to send {} VAD segment: {}", context, e);
-            } else {
-                self.chunk_id_counter += 1;
-            }
+    fn speech(&mut self, turn: Turn) -> SpeechTurn {
+        SpeechTurn {
+            samples: self.vad(turn.source).recent_audio(turn.start_ms, turn.end_ms),
+            start: turn.start_ms / 1000.0,
+            source: turn.source,
+            utterance_id: turn.id,
+            caption: None,
+            pauses: turn
+                .resumes_ms
+                .iter()
+                .map(|at| ((at - turn.start_ms) * 16.0).round() as usize)
+                .collect(),
         }
     }
 }
@@ -937,6 +889,7 @@ fn source_label(source: DeviceType) -> &'static str {
 
 /// Simple audio pipeline manager
 pub struct AudioPipelineManager {
+    voice: Option<Voice>,
     pipeline_handle: Option<JoinHandle<Result<()>>>,
     audio_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
 }
@@ -945,19 +898,24 @@ impl AudioPipelineManager {
     pub fn new() -> Self {
         Self {
             pipeline_handle: None,
+            voice: None,
             audio_sender: None,
         }
+    }
+
+    pub fn start_voice(&mut self, sink: crate::events::SharedEventSink, language: &str) {
+        self.voice = Voice::start(sink, language);
     }
 
     /// Start the audio pipeline with device information for adaptive buffering
     pub fn start(
         &mut self,
         state: Arc<RecordingState>,
-        transcription_sender: mpsc::UnboundedSender<AudioChunk>,
+        transcription_sender: mpsc::UnboundedSender<SpeechTurn>,
         target_chunk_duration_ms: u32,
         sample_rate: u32,
         recording_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
-        partial_sender: Option<mpsc::UnboundedSender<super::recording_state::PartialAudioChunk>>,
+        partial_sender: Option<mpsc::UnboundedSender<SpeechTurn>>,
         mic_device_name: String,
         system_device_name: String,
         mic_present: bool,
@@ -991,6 +949,8 @@ impl AudioPipelineManager {
         pipeline.recording_sender_for_mixed = recording_sender;
         // Streaming partials (None when disabled).
         pipeline.partial_sender = partial_sender;
+        pipeline.voice = self.voice.take();
+        pipeline.turns.streaming = pipeline.voice.is_some();
 
         let handle = tokio::spawn(async move { pipeline.run().await });
 

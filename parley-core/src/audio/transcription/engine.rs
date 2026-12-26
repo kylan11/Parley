@@ -25,18 +25,13 @@ impl TranscriptionEngine {
         }
     }
 
-    pub fn provider_name(&self) -> &str {
-        match self {
-            Self::Whisper(_) => "T3 Code",
-        }
-    }
 }
 
 /// Validate that the local Whisper model is ready before recording starts.
 pub async fn validate_transcription_model_ready(
     pool: Option<&sqlx::SqlitePool>,
 ) -> Result<(), String> {
-    info!("🔍 Checking T3 Code speech...");
+    info!("🔍 Checking speech recognition...");
 
     if let Err(init_error) = crate::whisper_engine::models::whisper_init().await {
         warn!("❌ Failed to initialize Whisper engine: {}", init_error);
@@ -49,25 +44,22 @@ pub async fn validate_transcription_model_ready(
     match crate::whisper_engine::models::whisper_validate_model_ready_with_config(pool).await {
         Ok(model_name) => {
             info!(
-                "✅ T3 Code validation successful: {} is ready",
+                "✅ Speech recognition is ready: {}",
                 model_name
             );
             Ok(())
         }
         Err(e) => {
-            warn!("❌ T3 Code validation failed: {}", e);
+            warn!("❌ Speech recognition is not ready: {}", e);
             Err(e)
         }
     }
 }
 
-/// Get or initialize the Whisper transcription engine for live recording.
-/// Remote providers (e.g., OpenAI) are not used during the live audio path —
-/// the worker pool is currently Whisper-only.
+/// Get or initialize the transcription engine for live recording.
 pub async fn get_or_init_transcription_engine(
     pool: Option<&sqlx::SqlitePool>,
 ) -> Result<TranscriptionEngine, String> {
-    info!("🎤 Connecting to T3 Code speech");
     let whisper_engine = get_or_init_whisper(pool).await?;
     Ok(TranscriptionEngine::Whisper(whisper_engine))
 }

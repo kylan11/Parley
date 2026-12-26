@@ -73,12 +73,13 @@ use anyhow::Result;
 // All three compare CAM++ embeddings by cosine similarity, and their
 // ordering is load-bearing:
 //
-//   TURN_SPLIT_SIMILARITY (0.50) < DEFAULT_CLUSTER_THRESHOLD (0.55)
+//   TURN_SPLIT_SIMILARITY (0.35) < DEFAULT_CLUSTER_THRESHOLD (0.55)
 //                                < PROFILE_MATCH_THRESHOLD (0.60)
 //
-// - Turn splitting compares single ~1s windows — the noisiest embeddings in
-//   the system — so it uses the most forgiving cutoff: only a clear drop in
-//   similarity between adjacent windows is treated as a speaker change.
+// - Turn splitting compares single windows of a few seconds — the noisiest
+//   embeddings in the system — and a wrong split costs the text its context,
+//   so it uses the most forgiving cutoff: only a clear drop in similarity
+//   between adjacent windows is treated as a speaker change.
 // - In-session clustering compares a full-segment embedding against running
 //   centroids. A wrong merge here shows two people under one "Speaker N";
 //   a wrong split just fragments one person across two labels (annoying but
@@ -98,10 +99,11 @@ pub const DEFAULT_CLUSTER_THRESHOLD: f32 = 0.55;
 /// transcripts with someone else's name.
 pub const PROFILE_MATCH_THRESHOLD: f32 = 0.60;
 
-/// Cosine similarity *below* which two adjacent ~1s analysis windows inside
-/// one VAD segment are treated as a speaker change (see
-/// [`Diarizer::speaker_turns`]).
-pub const TURN_SPLIT_SIMILARITY: f32 = 0.50;
+/// Cosine similarity *below* which two neighbouring stretches of speech are
+/// treated as a speaker change (see [`Diarizer::speaker_turns`]). Measured on
+/// windows of 3 s in English meetings and Italian audiobooks: every change of
+/// speaker scored below 0.35, and so did under 1% of the windows of one person.
+pub const TURN_SPLIT_SIMILARITY: f32 = 0.35;
 
 /// Merge cutoff for the post-recording offline re-clustering (HAC in
 /// [`refinement`]). Kept equal to [`DEFAULT_CLUSTER_THRESHOLD`] today, but
@@ -409,33 +411,24 @@ impl Diarizer {
         })
     }
 
-    /// Detect speaker-turn boundaries within a single VAD segment and return
-    /// the contiguous sub-ranges that each belong to one speaker. Returns a
-    /// single whole-segment range when the audio is too short to split
-    /// reliably or holds one speaker throughout.
+    /// Detect speaker changes within a stretch of speech and return the
+    /// contiguous sub-ranges that each belong to one speaker. Returns a
+    /// single whole range when the audio is too short to split reliably or
+    /// holds one speaker throughout. `pauses` are the offsets where speech goes
+    /// on after a short pause, the only places where it is split.
     ///
-    /// Works by embedding consecutive ~1s windows and cutting where adjacent
-    /// voice embeddings diverge — this catches speakers who talk back-to-back
-    /// with no silence gap, which VAD (silence-based) can't separate. The
-    /// caller transcribes and labels each returned range independently,
-    /// passing the range's precomputed embedding back into [`process`].
+    /// Works by embedding the stretches between pauses and cutting where
+    /// adjacent voice embeddings diverge. The caller transcribes and labels
+    /// each returned range independently, passing the range's precomputed
+    /// embedding back into [`process`].
     ///
     /// [`process`]: Diarizer::process
-    pub fn speaker_turns(&self, samples_16k: &[f32]) -> Vec<SpeakerTurn> {
+    pub fn speaker_turns(&self, samples_16k: &[f32], pauses: &[usize]) -> Vec<SpeakerTurn> {
         // Short speaker windows split continuous speech into isolated words.
         const WIN: usize = 3 * 16_000;
-        const MIN_TOTAL: usize = 2 * WIN;
 
         let n = samples_16k.len();
-        if n < MIN_TOTAL {
-            return vec![SpeakerTurn {
-                start: 0,
-                end: n,
-                embedding: None,
-            }];
-        }
-
-        let bounds = window_bounds(n, WIN);
+        let bounds = windows_between(n, pauses, WIN);
         if bounds.len() < 2 {
             return vec![SpeakerTurn {
                 start: 0,
@@ -568,25 +561,17 @@ fn resolve_label(
     }
 }
 
-/// Consecutive analysis-window `[start, end)` bounds over `n` samples. A short
-/// trailing remainder (< half a window) is folded into the previous window so
-/// we never embed a tiny, unreliable stub.
-fn window_bounds(n: usize, win: usize) -> Vec<(usize, usize)> {
-    let mut bounds: Vec<(usize, usize)> = Vec::new();
-    let mut s = 0;
-    while s < n {
-        let e = (s + win).min(n);
-        if e - s < win / 2 {
-            match bounds.last_mut() {
-                Some(last) => last.1 = n,
-                None => bounds.push((s, n)),
-            }
-            break;
+/// Analysis windows of at least `win` samples that start at a pause, so a change
+/// of speaker never splits a sentence.
+fn windows_between(n: usize, pauses: &[usize], win: usize) -> Vec<(usize, usize)> {
+    let mut edges = vec![0];
+    for &pause in pauses {
+        if pause - edges[edges.len() - 1] >= win && n - pause >= win {
+            edges.push(pause);
         }
-        bounds.push((s, e));
-        s = e;
     }
-    bounds
+    edges.push(n);
+    edges.windows(2).map(|edge| (edge[0], edge[1])).collect()
 }
 
 /// Group windows into speaker-turn ranges, cutting where adjacent (already
@@ -643,16 +628,10 @@ mod turn_tests {
     }
 
     #[test]
-    fn window_bounds_folds_short_trailer() {
-        // 2.4s @ 16k: two full 1s windows, 0.4s trailer folded into the second.
-        let b = window_bounds(38_400, 16_000);
-        assert_eq!(b, vec![(0, 16_000), (16_000, 38_400)]);
-    }
-
-    #[test]
-    fn window_bounds_exact_multiple() {
-        let b = window_bounds(32_000, 16_000);
-        assert_eq!(b, vec![(0, 16_000), (16_000, 32_000)]);
+    fn windows_start_at_the_pauses() {
+        assert_eq!(windows_between(75, &[35, 70], 30), [(0, 35), (35, 75)]);
+        assert_eq!(windows_between(80, &[10, 40], 30), [(0, 40), (40, 80)]);
+        assert_eq!(windows_between(130, &[], 30), [(0, 130)]);
     }
 
     #[test]
